@@ -410,7 +410,9 @@ pub(crate) fn preflight_plugin_manifest_for_revision(
 /// the author check, but never even open the declared program paths.
 #[cfg(windows)]
 pub(crate) fn read_preflight_declaration_manifest(source: &Path) -> Res<String> {
-    open_preflight_manifest(source).map(|snapshot| snapshot.raw).map_err(|(_, error)| error)
+    open_preflight_manifest(source)
+        .map(|snapshot| snapshot.raw)
+        .map_err(|(_, error)| error)
 }
 
 #[cfg(windows)]
@@ -439,11 +441,17 @@ fn open_preflight_manifest(source: &Path) -> Result<PreflightManifest, (&'static
             format!("无法读取插件包根目录中的 plugin.json：{e}"),
         )
     };
-    let (file, info) = sys::open_preflight_file(&manifest_path, &root, true)
-        .map_err(manifest_failure)?;
-    let raw = read_bounded_utf8_file(&file, info.size, MANIFEST_MAX_BYTES)
-        .map_err(manifest_failure)?;
-    Ok(PreflightManifest { source: normalized, _held_root, root, manifest: file, raw })
+    let (file, info) =
+        sys::open_preflight_file(&manifest_path, &root, true).map_err(manifest_failure)?;
+    let raw =
+        read_bounded_utf8_file(&file, info.size, MANIFEST_MAX_BYTES).map_err(manifest_failure)?;
+    Ok(PreflightManifest {
+        source: normalized,
+        _held_root,
+        root,
+        manifest: file,
+        raw,
+    })
 }
 
 #[cfg(windows)]
@@ -451,11 +459,20 @@ fn preflight_plugin_manifest_inner(
     source: &Path,
     expected: Option<&crate::plugins::ExternalManifestRevision>,
 ) -> Result<ValidatedPackage, (&'static str, String)> {
-    let PreflightManifest { source, _held_root, root, manifest, raw } = open_preflight_manifest(source)?;
+    let PreflightManifest {
+        source,
+        _held_root,
+        root,
+        manifest,
+        raw,
+    } = open_preflight_manifest(source)?;
     let source = Path::new(&source);
     let fail_source = |e: String| ("source", e);
     if expected.is_some_and(|revision| !revision.matches(&raw)) {
-        return Err(("manifest_changed", "清单已变化，请刷新插件后再检查。".into()));
+        return Err((
+            "manifest_changed",
+            "清单已变化，请刷新插件后再检查。".into(),
+        ));
     }
     // The management check keeps the same protected manifest handle open
     // through the path-only checks; the original author CLI scope is unchanged.
@@ -579,12 +596,14 @@ pub(crate) fn validate_windows_lexical_source(raw: &str) -> Res<(String, String)
         normalized.push_str(part);
         last = Some(part.to_string());
     }
-    let folder = last.ok_or_else(|| "不能导入整个磁盘根目录，请选择具体插件包文件夹。".to_string())?;
+    let folder =
+        last.ok_or_else(|| "不能导入整个磁盘根目录，请选择具体插件包文件夹。".to_string())?;
     if is_archive_name(&folder) {
         return Err("暂不支持压缩包导入，请先解压后再选择包含 plugin.json 的本地文件夹。".into());
     }
-    validate_entry_name(&folder, MAX_FOLDER_NAME_LEN, false)
-        .map_err(|_| "插件文件夹名称不合法（不能以点开头、包含非法字符或使用保留名称）。".to_string())?;
+    validate_entry_name(&folder, MAX_FOLDER_NAME_LEN, false).map_err(|_| {
+        "插件文件夹名称不合法（不能以点开头、包含非法字符或使用保留名称）。".to_string()
+    })?;
     Ok((normalized, folder))
 }
 
@@ -709,7 +728,9 @@ fn reject_overlapping_paths(
         || paths_overlap(&src, &staging, ci)
         || paths_overlap(&src, &bundled, ci)
     {
-        return Err("不能从轻坞配置目录、插件目录或包含目标目录的上级目录导入，避免递归或自覆盖。".into());
+        return Err(
+            "不能从轻坞配置目录、插件目录或包含目标目录的上级目录导入，避免递归或自覆盖。".into(),
+        );
     }
     Ok(())
 }
@@ -847,7 +868,9 @@ fn copy_dir_tree(
             .file_type()
             .map_err(|e| format!("无法读取条目类型（{name}）：{e}"))?;
         if ftype.is_symlink() {
-            return Err(format!("插件目录包含符号链接或重解析点（{name}），已拒绝导入。"));
+            return Err(format!(
+                "插件目录包含符号链接或重解析点（{name}），已拒绝导入。"
+            ));
         }
 
         let src_child = entry.path();
@@ -912,7 +935,9 @@ fn copy_dir_tree(
                 &source_root.final_path,
             )?;
             if file_info.is_dir {
-                return Err(format!("条目类型在复制期间发生变化（{name}），已拒绝导入。"));
+                return Err(format!(
+                    "条目类型在复制期间发生变化（{name}），已拒绝导入。"
+                ));
             }
             if file_info.size > budget.limits.max_file_bytes {
                 return Err(format!(
@@ -927,16 +952,16 @@ fn copy_dir_tree(
                 ));
             }
 
-            let (mut dst_file, dst_info) = sys::create_stage_file(
-                &dst_child,
-                stage_root.id.volume,
-                &stage_root.final_path,
-            )?;
+            let (mut dst_file, dst_info) =
+                sys::create_stage_file(&dst_child, stage_root.id.volume, &stage_root.final_path)?;
             let copied = stream_copy_bounded(
                 &mut src_file,
                 &mut dst_file,
                 budget.limits.max_file_bytes,
-                budget.limits.max_total_bytes.saturating_sub(budget.total_bytes),
+                budget
+                    .limits
+                    .max_total_bytes
+                    .saturating_sub(budget.total_bytes),
                 &name,
                 cancel,
             )?;
@@ -949,12 +974,17 @@ fn copy_dir_tree(
                 &dst_child,
                 file_info.id,
                 dst_info.id,
-                budget.limits.max_total_bytes.saturating_sub(budget.total_bytes),
+                budget
+                    .limits
+                    .max_total_bytes
+                    .saturating_sub(budget.total_bytes),
                 &name,
             )?;
             budget.total_bytes = budget.total_bytes.saturating_add(motw_bytes);
         } else {
-            return Err(format!("插件目录包含不受支持的特殊文件（{name}），已拒绝导入。"));
+            return Err(format!(
+                "插件目录包含不受支持的特殊文件（{name}），已拒绝导入。"
+            ));
         }
     }
     Ok(())
@@ -1020,7 +1050,8 @@ fn read_bounded_utf8_checked(
     expected_volume: Option<u64>,
     expected_parent_final: Option<&str>,
 ) -> Res<String> {
-    let (file, size) = sys::open_checked_regular_file(path, expected_volume, expected_parent_final)?;
+    let (file, size) =
+        sys::open_checked_regular_file(path, expected_volume, expected_parent_final)?;
     read_bounded_utf8_file(file, size, limit)
 }
 
@@ -1038,7 +1069,10 @@ fn read_bounded_utf8_file(file: impl Read, size: u64, limit: u64) -> Res<String>
     String::from_utf8(raw).map_err(|_| "文件必须是 UTF-8 编码。".into())
 }
 
-fn read_enabled_state_checked<S>(user_dir: &Path, parse_enabled_state: &S) -> Res<BTreeMap<String, bool>>
+fn read_enabled_state_checked<S>(
+    user_dir: &Path,
+    parse_enabled_state: &S,
+) -> Res<BTreeMap<String, bool>>
 where
     S: Fn(&str) -> Res<BTreeMap<String, bool>>,
 {
@@ -1055,8 +1089,9 @@ where
             if raw.len() as u64 > MANIFEST_MAX_BYTES {
                 return Err("插件启停配置超过 128 KiB，请先修正后再导入插件。".into());
             }
-            let text = String::from_utf8(raw)
-                .map_err(|_| "插件启停配置已损坏（非 UTF-8），请先修正后再导入插件。".to_string())?;
+            let text = String::from_utf8(raw).map_err(|_| {
+                "插件启停配置已损坏（非 UTF-8），请先修正后再导入插件。".to_string()
+            })?;
             parse_enabled_state(&text)
                 .map_err(|_| "插件启停配置已损坏，请先修正后再导入插件。".to_string())
         }
@@ -1089,7 +1124,9 @@ fn check_plugins_dir_slots(
     }
     let builtin_count = loaded_packages.iter().filter(|p| p.root.is_none()).count();
     if dir_count.saturating_add(builtin_count) >= MAX_INSTALLED_PACKAGES {
-        return Err(format!("已安装插件数量达到上限（{MAX_INSTALLED_PACKAGES}），已拒绝导入。"));
+        return Err(format!(
+            "已安装插件数量达到上限（{MAX_INSTALLED_PACKAGES}），已拒绝导入。"
+        ));
     }
     Ok(())
 }
@@ -1116,11 +1153,16 @@ where
             Err(e) => return Err(format!("无法检查现有插件目录：{e}")),
         };
         for item in read.flatten() {
-            if !item.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+            if !item
+                .file_type()
+                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            {
                 continue;
             }
             let manifest_path = item.path().join("plugin.json");
-            if let Ok(raw) = read_bounded_utf8_checked(&manifest_path, MANIFEST_MAX_BYTES, None, None) {
+            if let Ok(raw) =
+                read_bounded_utf8_checked(&manifest_path, MANIFEST_MAX_BYTES, None, None)
+            {
                 if extract_conflict_id(&raw).as_deref() == Some(candidate_id) {
                     return Err(format!(
                         "磁盘上已存在相同插件 ID（{candidate_id}），为避免冲突或覆盖已拒绝导入。"
@@ -1169,9 +1211,8 @@ pub(crate) fn pick_plugin_folder(
         }
         let _guard = ComGuard;
 
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| "无法创建系统文件夹选择对话框。".to_string())?;
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| "无法创建系统文件夹选择对话框。".to_string())?;
         let options = dialog
             .GetOptions()
             .map_err(|_| "无法读取文件夹选择器选项。".to_string())?;
@@ -1211,9 +1252,8 @@ pub(crate) fn pick_plugin_folder(
 #[cfg(windows)]
 mod sys {
     use super::{
-        is_archive_name, is_same_or_descendant, read_bounded_zone_bytes,
-        strip_dos_verbatim_prefix, zone_identifier_path, FileId, HandleInfo,
-        MAX_ZONE_IDENTIFIER_BYTES,
+        is_archive_name, is_same_or_descendant, read_bounded_zone_bytes, strip_dos_verbatim_prefix,
+        zone_identifier_path, FileId, HandleInfo, MAX_ZONE_IDENTIFIER_BYTES,
     };
     use crate::{
         core::Res,
@@ -1227,8 +1267,8 @@ mod sys {
         path::{Component, Path, PathBuf, Prefix},
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, MoveFileExW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+        MoveFileExW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FILE_TYPE_DISK,
@@ -1289,7 +1329,10 @@ mod sys {
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         let handle = file.as_raw_handle().cast();
         if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-            return Err(format!("无法验证文件句柄信息：{}", io::Error::last_os_error()));
+            return Err(format!(
+                "无法验证文件句柄信息：{}",
+                io::Error::last_os_error()
+            ));
         }
         check_attributes(info.dwFileAttributes)?;
         let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -1298,16 +1341,21 @@ mod sys {
         }
 
         let mut buf = vec![0u16; 512];
-        let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        let mut len =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
         if len == 0 {
-            return Err(format!("无法解析文件句柄真实路径：{}", io::Error::last_os_error()));
+            return Err(format!(
+                "无法解析文件句柄真实路径：{}",
+                io::Error::last_os_error()
+            ));
         }
         if len as usize >= buf.len() {
             if len > 4096 {
                 return Err("真实路径过长，已拒绝导入。".into());
             }
             buf.resize(len as usize, 0);
-            len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            len =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
             if len == 0 || len as usize >= buf.len() {
                 return Err("无法解析文件句柄真实路径。".into());
             }
@@ -1689,7 +1737,10 @@ mod sys {
         #[cfg(not(unix))]
         {
             let _ = meta;
-            FileId { volume: 0, index: 0 }
+            FileId {
+                volume: 0,
+                index: 0,
+            }
         }
     }
 
@@ -1786,7 +1837,9 @@ mod sys {
         let file = opts
             .open(path)
             .map_err(|e| format!("无法打开源插件文件（可能为符号链接）：{e}"))?;
-        let meta = file.metadata().map_err(|e| format!("无法读取文件元数据：{e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("无法读取文件元数据：{e}"))?;
         let info = meta_info(path, &meta)?;
         if !meta.is_file() {
             return Err("插件目录包含非普通文件，已拒绝导入。".into());
@@ -1811,7 +1864,9 @@ mod sys {
         let file = opts
             .open(path)
             .map_err(|e| format!("无法创建暂存文件：{e}"))?;
-        let meta = file.metadata().map_err(|e| format!("无法读取暂存文件元数据：{e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("无法读取暂存文件元数据：{e}"))?;
         let info = meta_info(path, &meta)?;
         if !meta.is_file() || !is_same_or_descendant(stage_final, &info.final_path, false) {
             return Err("暂存文件校验脱离受控目录，已中止导入。".into());
@@ -1947,7 +2002,11 @@ mod tests {
     fn write_sample_pkg(root: &Path, folder: &str, id: &str, name: &str) -> PathBuf {
         let dir = root.join(folder);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("plugin.json"), valid_manifest(id, name, "bin/run.ps1")).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            valid_manifest(id, name, "bin/run.ps1"),
+        )
+        .unwrap();
         // Sentinel payload: would write a marker if anything ever executed it.
         std::fs::write(
             dir.join("bin/run.ps1"),
@@ -1977,7 +2036,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(source).unwrap().count(), 3);
 
         std::fs::write(source.join("plugin.json"), [0xff_u8]).unwrap();
-        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "manifest_read");
+        assert_eq!(
+            preflight_plugin_manifest(source).unwrap_err().0,
+            "manifest_read"
+        );
         std::fs::write(source.join("plugin.json"), "{").unwrap();
         assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "manifest");
         std::fs::write(
@@ -1993,10 +2055,16 @@ mod tests {
         .unwrap();
 
         std::fs::hard_link(&program, source.join("another.ps1")).unwrap();
-        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "program_path");
+        assert_eq!(
+            preflight_plugin_manifest(source).unwrap_err().0,
+            "program_path"
+        );
         std::fs::remove_file(source.join("another.ps1")).unwrap();
         std::fs::remove_file(program).unwrap();
-        assert_eq!(preflight_plugin_manifest(source).unwrap_err().0, "program_path");
+        assert_eq!(
+            preflight_plugin_manifest(source).unwrap_err().0,
+            "program_path"
+        );
     }
 
     #[cfg(windows)]
@@ -2009,19 +2077,43 @@ mod tests {
         let plugin_dir = root.join("plugins");
         std::fs::create_dir(&plugin_dir).unwrap();
         let source = write_sample_pkg(&plugin_dir, "example", "test.revision", "作者测试");
-        let registry = crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
-        let revision = registry.external_manifest_revision("test.revision").unwrap();
-        assert_eq!(preflight_plugin_manifest_for_revision(&source, &revision).unwrap().id, "test.revision");
+        let registry =
+            crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
+        let revision = registry
+            .external_manifest_revision("test.revision")
+            .unwrap();
+        assert_eq!(
+            preflight_plugin_manifest_for_revision(&source, &revision)
+                .unwrap()
+                .id,
+            "test.revision"
+        );
 
         let manifest = source.join("plugin.json");
         let raw = std::fs::read_to_string(&manifest).unwrap();
         std::fs::write(&manifest, format!("{raw} ")).unwrap();
         std::fs::remove_file(source.join("bin/run.ps1")).unwrap();
-        assert_eq!(preflight_plugin_manifest_for_revision(&source, &revision).unwrap_err().0, "manifest_changed");
-        assert_eq!(preflight_plugin_manifest(&source).unwrap_err().0, "program_path");
-        assert_eq!(read_preflight_declaration_manifest(&source).unwrap(), format!("{raw} "));
-        let refreshed = crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
-        let declared = refreshed.external_declaration_snapshot("test.revision").unwrap().load().unwrap();
+        assert_eq!(
+            preflight_plugin_manifest_for_revision(&source, &revision)
+                .unwrap_err()
+                .0,
+            "manifest_changed"
+        );
+        assert_eq!(
+            preflight_plugin_manifest(&source).unwrap_err().0,
+            "program_path"
+        );
+        assert_eq!(
+            read_preflight_declaration_manifest(&source).unwrap(),
+            format!("{raw} ")
+        );
+        let refreshed =
+            crate::plugins::Registry::load(&crate::core::Settings::default(), root, root);
+        let declared = refreshed
+            .external_declaration_snapshot("test.revision")
+            .unwrap()
+            .load()
+            .unwrap();
         assert_eq!(declared.len(), 1); // Still available with the declared program absent.
     }
 
@@ -2095,7 +2187,10 @@ mod tests {
         assert!(imported.installed_dir.join("bin/run.ps1").is_file());
         assert!(!user.join("plugins-enabled.json").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
-        assert!(!imported.installed_dir.join("SHOULD_NEVER_EXECUTE.txt").exists());
+        assert!(!imported
+            .installed_dir
+            .join("SHOULD_NEVER_EXECUTE.txt")
+            .exists());
         assert!(!src.join("SHOULD_NEVER_EXECUTE.txt").exists());
 
         let registry = Registry::load(&Settings::default(), &app, &user);
@@ -2105,7 +2200,10 @@ mod tests {
             .iter()
             .find(|p| p.id == "example.demo-import")
             .expect("imported package visible in registry");
-        assert!(!pkg.enabled, "imported package must stay disabled by default");
+        assert!(
+            !pkg.enabled,
+            "imported package must stay disabled by default"
+        );
         let url = HostInput::text("https://example.invalid/test").unwrap();
         assert!(registry
             .query_input(Surface::Launcher, &url, false)
@@ -2215,7 +2313,13 @@ mod tests {
         .unwrap_err()
         .contains("不存在"));
 
-        assert!(!user.join("plugins").exists() || std::fs::read_dir(user.join("plugins")).unwrap().next().is_none());
+        assert!(
+            !user.join("plugins").exists()
+                || std::fs::read_dir(user.join("plugins"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
         assert!(!user.join(STAGING_DIR_NAME).exists());
     }
 
@@ -2268,8 +2372,12 @@ mod tests {
         // 3. Stale `"id": true` in plugins-enabled.json blocks import to avoid silent auto-enable.
         let state_file = user.join("plugins-enabled.json");
         std::fs::write(&state_file, r#"{"example.pre-enabled": true}"#).unwrap();
-        let src_pre_enabled =
-            write_sample_pkg(tmp.path(), "fresh-folder-2", "example.pre-enabled", "曾启用");
+        let src_pre_enabled = write_sample_pkg(
+            tmp.path(),
+            "fresh-folder-2",
+            "example.pre-enabled",
+            "曾启用",
+        );
         assert!(import_plugin_package(&ImportRequest {
             source: &src_pre_enabled,
             user_dir: &user,
@@ -2294,7 +2402,10 @@ mod tests {
         })
         .unwrap_err()
         .contains("已损坏"));
-        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "{not valid json");
+        assert_eq!(
+            std::fs::read_to_string(&state_file).unwrap(),
+            "{not valid json"
+        );
     }
 
     #[test]
@@ -2419,8 +2530,12 @@ mod tests {
         std::fs::create_dir_all(&bundled).unwrap();
         write_sample_pkg(&bundled, "bundled-one", "example.bundled-id", "内置示例");
 
-        let src_bundled_dup =
-            write_sample_pkg(tmp.path(), "incoming-bundled", "example.bundled-id", "重复内置");
+        let src_bundled_dup = write_sample_pkg(
+            tmp.path(),
+            "incoming-bundled",
+            "example.bundled-id",
+            "重复内置",
+        );
         assert!(import_plugin_package(&ImportRequest {
             source: &src_bundled_dup,
             user_dir: &user,
@@ -2440,8 +2555,12 @@ mod tests {
             problem: None,
             root: Some(user.join("plugins/already-there")),
         }];
-        let src_loaded_dup =
-            write_sample_pkg(tmp.path(), "incoming-loaded", "example.loaded-on", "重复加载");
+        let src_loaded_dup = write_sample_pkg(
+            tmp.path(),
+            "incoming-loaded",
+            "example.loaded-on",
+            "重复加载",
+        );
         assert!(import_plugin_package(&ImportRequest {
             source: &src_loaded_dup,
             user_dir: &user,
@@ -2470,10 +2589,19 @@ mod tests {
 
         let mk_junction = |link: &Path, target: &Path| {
             let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()])
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                ])
                 .status()
                 .expect("invoke mklink /J");
-            assert!(status.success(), "mklink /J should create a junction without admin");
+            assert!(
+                status.success(),
+                "mklink /J should create a junction without admin"
+            );
         };
 
         // 1. Source root is a junction.
@@ -2618,14 +2746,22 @@ mod tests {
         assert_eq!(p.to_str().unwrap(), r"C:\pkg\bin\run.ps1:Zone.Identifier");
 
         let exact = vec![b'a'; MAX_ZONE_IDENTIFIER_BYTES as usize];
-        let got = read_bounded_zone_bytes(std::io::Cursor::new(&exact), MAX_ZONE_IDENTIFIER_BYTES, "run.ps1")
-            .expect("exact 4 KiB Zone.Identifier should be allowed");
+        let got = read_bounded_zone_bytes(
+            std::io::Cursor::new(&exact),
+            MAX_ZONE_IDENTIFIER_BYTES,
+            "run.ps1",
+        )
+        .expect("exact 4 KiB Zone.Identifier should be allowed");
         assert_eq!(got, exact);
 
         let over = vec![b'a'; (MAX_ZONE_IDENTIFIER_BYTES + 1) as usize];
-        assert!(read_bounded_zone_bytes(std::io::Cursor::new(&over), MAX_ZONE_IDENTIFIER_BYTES, "run.ps1")
-            .unwrap_err()
-            .contains("上限"));
+        assert!(read_bounded_zone_bytes(
+            std::io::Cursor::new(&over),
+            MAX_ZONE_IDENTIFIER_BYTES,
+            "run.ps1"
+        )
+        .unwrap_err()
+        .contains("上限"));
     }
 
     #[cfg(unix)]
@@ -2654,8 +2790,14 @@ mod tests {
         assert!(!user.join("plugins/hl-pkg").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret-data");
-        assert_eq!(std::fs::read_to_string(src.join("plugin.json")).unwrap(), original_manifest);
-        assert_eq!(std::fs::read_to_string(src.join("bin/run.ps1")).unwrap(), original_script);
+        assert_eq!(
+            std::fs::read_to_string(src.join("plugin.json")).unwrap(),
+            original_manifest
+        );
+        assert_eq!(
+            std::fs::read_to_string(src.join("bin/run.ps1")).unwrap(),
+            original_script
+        );
     }
 
     #[cfg(windows)]
@@ -2683,13 +2825,18 @@ mod tests {
         assert!(err.contains("硬链接"), "unexpected error: {err}");
         assert!(!user.join("plugins/hl-pkg").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "do-not-exfiltrate");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "do-not-exfiltrate"
+        );
 
         // 2. Valid Zone.Identifier is preserved verbatim; arbitrary other ADS is NOT copied.
         let motw_src = write_sample_pkg(tmp.path(), "motw-pkg", "example.win-motw", "来源标记测试");
         let src_script = motw_src.join("bin/run.ps1");
-        let motw_bytes = b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/plugin.zip\r\n";
-        std::fs::write(zone_identifier_path(&src_script), motw_bytes).expect("write Zone.Identifier");
+        let motw_bytes =
+            b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/plugin.zip\r\n";
+        std::fs::write(zone_identifier_path(&src_script), motw_bytes)
+            .expect("write Zone.Identifier");
         let mut extra_ads = src_script.as_os_str().to_os_string();
         extra_ads.push(":ExtraStream");
         std::fs::write(PathBuf::from(&extra_ads), b"should-not-copy").expect("write extra ADS");
@@ -2718,7 +2865,8 @@ mod tests {
         );
 
         // 3. Oversized Zone.Identifier (> 4 KiB) fails the entire import and rolls back cleanly.
-        let over_src = write_sample_pkg(tmp.path(), "motw-over", "example.win-motw-over", "超限标记");
+        let over_src =
+            write_sample_pkg(tmp.path(), "motw-over", "example.win-motw-over", "超限标记");
         let over_script = over_src.join("bin/run.ps1");
         let oversized = vec![b'z'; (MAX_ZONE_IDENTIFIER_BYTES + 1) as usize];
         std::fs::write(zone_identifier_path(&over_script), &oversized).unwrap();
@@ -2735,10 +2883,18 @@ mod tests {
         );
         assert!(!user.join("plugins/motw-over").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
-        assert_eq!(std::fs::read(zone_identifier_path(&over_script)).unwrap(), oversized);
+        assert_eq!(
+            std::fs::read(zone_identifier_path(&over_script)).unwrap(),
+            oversized
+        );
 
         // 4. Existing but unreadable (exclusively locked) Zone.Identifier fails instead of silently dropping.
-        let locked_src = write_sample_pkg(tmp.path(), "motw-locked", "example.win-motw-locked", "不可读标记");
+        let locked_src = write_sample_pkg(
+            tmp.path(),
+            "motw-locked",
+            "example.win-motw-locked",
+            "不可读标记",
+        );
         let locked_script = locked_src.join("bin/run.ps1");
         let locked_zone_path = zone_identifier_path(&locked_script);
         std::fs::write(&locked_zone_path, motw_bytes).unwrap();
@@ -2755,7 +2911,10 @@ mod tests {
             loaded_packages: &[],
         })
         .unwrap_err();
-        assert!(lock_err.contains("Zone.Identifier"), "unexpected error: {lock_err}");
+        assert!(
+            lock_err.contains("Zone.Identifier"),
+            "unexpected error: {lock_err}"
+        );
         assert!(!user.join("plugins/motw-locked").exists());
         assert!(!user.join(STAGING_DIR_NAME).exists());
         drop(_exclusive_lock);

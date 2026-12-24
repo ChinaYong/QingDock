@@ -13,22 +13,21 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::core::{BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
+use windows::core::{IUnknown, IUnknown_Vtbl, Interface, BSTR, GUID, HRESULT, PCWSTR};
 use windows::Win32::{
     Storage::FileSystem::GetDriveTypeW,
     System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED, IServiceProvider,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
     },
     UI::Accessibility::{
         CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
-        IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_LegacyIAccessiblePatternId,
-        UIA_TextPatternId,
+        IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_LegacyIAccessiblePatternId, UIA_TextPatternId,
     },
 };
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HWND, ERROR_BROKEN_PIPE, ERROR_NO_DATA},
+    Foundation::{GlobalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HWND},
     Globalization::{MultiByteToWideChar, CP_OEMCP},
     System::{
         DataExchange::*,
@@ -76,32 +75,52 @@ pub(crate) struct StartMenuApp {
 }
 
 pub(crate) fn apps() -> Vec<StartMenuApp> {
-    let [user, shared] = ["APPDATA", "PROGRAMDATA"].map(|key| std::env::var_os(key)
-        .map(|path| PathBuf::from(path).join("Microsoft/Windows/Start Menu/Programs")));
+    let [user, shared] = ["APPDATA", "PROGRAMDATA"].map(|key| {
+        std::env::var_os(key)
+            .map(|path| PathBuf::from(path).join("Microsoft/Windows/Start Menu/Programs"))
+    });
     start_menu_apps([user.as_deref(), shared.as_deref()])
 }
 
 /// Scan the two existing Start Menu roots without resolving shortcuts. Even
 /// links to the same EXE can specify different arguments and working folders.
 pub(crate) fn start_menu_apps(roots: [Option<&Path>; 2]) -> Vec<StartMenuApp> {
-    struct Found { name: String, folded: String, path: PathBuf, source: usize }
+    struct Found {
+        name: String,
+        folded: String,
+        path: PathBuf,
+        source: usize,
+    }
     fn scan(root: &Path, depth: u8, source: usize, out: &mut Vec<Found>) {
         if depth > 6 || out.len() > 3500 {
             return;
         }
-        let Ok(read) = std::fs::read_dir(root) else { return; };
+        let Ok(read) = std::fs::read_dir(root) else {
+            return;
+        };
         for f in read.flatten() {
             if out.len() > 3500 {
                 break;
             }
-            let Ok(meta) = f.file_type() else { continue; };
+            let Ok(meta) = f.file_type() else {
+                continue;
+            };
             let path = f.path();
             if meta.is_dir() {
                 scan(&path, depth + 1, source, out);
-            } else if meta.is_file() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")) {
+            } else if meta.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+            {
                 if let Some(stem) = path.file_stem() {
                     let name = stem.to_string_lossy().into_owned();
-                    out.push(Found { folded: name.to_lowercase(), name, path, source });
+                    out.push(Found {
+                        folded: name.to_lowercase(),
+                        name,
+                        path,
+                        source,
+                    });
                 }
             }
         }
@@ -121,7 +140,9 @@ pub(crate) fn start_menu_apps(roots: [Option<&Path>; 2]) -> Vec<StartMenuApp> {
     let mut result = Vec::with_capacity(found.len());
     for group in found.chunk_by(|a, b| a.folded == b.folded) {
         let mut source_counts = [0usize; 2];
-        for app in group { source_counts[app.source] += 1; }
+        for app in group {
+            source_counts[app.source] += 1;
+        }
         let mut source_index = [0usize; 2];
         for app in group {
             let name = app.name.clone();
@@ -136,7 +157,11 @@ pub(crate) fn start_menu_apps(roots: [Option<&Path>; 2]) -> Vec<StartMenuApp> {
                     format!("{name} · {source} {}", source_index[app.source])
                 }
             };
-            result.push(StartMenuApp { name, label, path: app.path.clone() });
+            result.push(StartMenuApp {
+                name,
+                label,
+                path: app.path.clone(),
+            });
         }
     }
     result
@@ -153,9 +178,14 @@ pub fn system() -> (String, bool) {
     own.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let mib = 1_048_576;
     let memory = physical_memory();
-    let has_working_set = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) } != 0;
+    let has_working_set =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) } != 0;
     let total = if let Some((available, total)) = memory {
-        format!("机器可用物理内存：{} MiB / {} MiB", available / mib, total / mib)
+        format!(
+            "机器可用物理内存：{} MiB / {} MiB",
+            available / mib,
+            total / mib
+        )
     } else {
         "无法读取系统内存".into()
     };
@@ -263,17 +293,25 @@ struct PipeOutput {
 
 impl PipeOutput {
     fn poll(&mut self, pipe: &mut (impl Read + AsRawHandle)) -> bool {
-        if self.finished { return false; }
+        if self.finished {
+            return false;
+        }
         let mut available = 0;
         let ok = unsafe {
-            PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
         };
         if ok == 0 {
             let error = io::Error::last_os_error().raw_os_error();
             self.finished = true;
-            self.read_error = !error.is_some_and(|n| {
-                n == ERROR_BROKEN_PIPE as i32 || n == ERROR_NO_DATA as i32
-            });
+            self.read_error =
+                !error.is_some_and(|n| n == ERROR_BROKEN_PIPE as i32 || n == ERROR_NO_DATA as i32);
             return false;
         }
         let mut buffer = [0u8; 8192];
@@ -284,7 +322,10 @@ impl PipeOutput {
             // available snapshot, even if another writer keeps its end open.
             let wanted = remaining.min(buffer.len());
             match pipe.read(&mut buffer[..wanted]) {
-                Ok(0) => { self.finished = true; break; }
+                Ok(0) => {
+                    self.finished = true;
+                    break;
+                }
                 Ok(n) => {
                     remaining -= n;
                     let keep = n.min(150_000usize.saturating_sub(self.bytes.len()));
@@ -292,7 +333,11 @@ impl PipeOutput {
                     self.truncated |= keep < n;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => { self.finished = true; self.read_error = true; break; }
+                Err(_) => {
+                    self.finished = true;
+                    self.read_error = true;
+                    break;
+                }
             }
         }
         remaining < budget
@@ -300,7 +345,9 @@ impl PipeOutput {
 
     fn render(self, report_open_pipe: bool) -> String {
         let mut text = decode_console(&self.bytes);
-        if self.truncated { text.push_str("\n［超出显示上限］"); }
+        if self.truncated {
+            text.push_str("\n［超出显示上限］");
+        }
         if self.read_error {
             text.push_str("\n［部分输出无法读取］");
         } else if report_open_pipe && !self.finished {
@@ -323,7 +370,10 @@ pub(crate) fn new_shortcut_history_id() -> Res<String> {
         return Err("无法生成快捷指令历史标识。".into());
     }
     let suffix = u64::from_be_bytes(guid.data4);
-    Ok(format!("{:08x}{:04x}{:04x}{suffix:016x}", guid.data1, guid.data2, guid.data3))
+    Ok(format!(
+        "{:08x}{:04x}{:04x}{suffix:016x}",
+        guid.data1, guid.data2, guid.data3
+    ))
 }
 
 pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
@@ -331,7 +381,10 @@ pub fn save_json(root: &Path, name: &str, value: &str) -> Res<()> {
 }
 
 pub(crate) fn save_json_checked(
-    root: &Path, name: &str, value: &str, verify: impl FnOnce() -> Res<()>,
+    root: &Path,
+    name: &str,
+    value: &str,
+    verify: impl FnOnce() -> Res<()>,
 ) -> Res<()> {
     use std::fs::OpenOptions;
     let stamp = std::time::SystemTime::now()
@@ -355,7 +408,9 @@ pub(crate) fn save_json_checked(
             return Err(e.to_string());
         }
     }
-    if let Err(error) = verify().and_then(|()| std::fs::rename(&stage, &final_path).map_err(|e| e.to_string())) {
+    if let Err(error) =
+        verify().and_then(|()| std::fs::rename(&stage, &final_path).map_err(|e| e.to_string()))
+    {
         let _ = std::fs::remove_file(&stage);
         return Err(error);
     }
@@ -455,7 +510,9 @@ fn path_identity(file: &std::fs::File, error_context: &str) -> Res<ExecutableIde
     if unsafe {
         GetFileInformationByHandle(handle, &mut info) == 0
             || GetFileInformationByHandleEx(
-                handle, FileBasicInfo, (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32,
             ) == 0
     } {
@@ -479,7 +536,9 @@ pub(crate) fn shortcut_program_identity(path: &Path) -> Res<ExecutableIdentity> 
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
-    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
         .map_err(|error| format!("无法核对指令程序：{error}"))?;
     path_identity(&file, "无法确认指令程序身份")
 }
@@ -496,7 +555,9 @@ pub(crate) fn sample_executable_identity(path: &Path) -> Res<ExecutableIdentity>
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
-    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
         .map_err(|e| e.to_string())?;
     executable_identity(&file)
 }
@@ -518,7 +579,8 @@ pub(crate) fn sample_fingerprint(
     let mut buffer = [0; 32 * 1024];
     while remaining != 0 {
         let count = remaining.min(buffer.len());
-        file.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        file.read_exact(&mut buffer[..count])
+            .map_err(|e| e.to_string())?;
         hasher.write(&buffer[..count]);
         remaining -= count;
     }
@@ -534,8 +596,14 @@ fn sample_fingerprint_detects_same_size_rewrite_and_same_path_replacement() {
     use std::fs::{self, FileTimes, OpenOptions};
     use std::hash::RandomState;
 
-    let stem = format!("QingDockFingerprint-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let stem = format!(
+        "QingDockFingerprint-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     let root = std::env::temp_dir().join(stem);
     fs::create_dir(&root).unwrap();
     let path = root.join("url-inspect.exe");
@@ -549,7 +617,8 @@ fn sample_fingerprint_detects_same_size_rewrite_and_same_path_replacement() {
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         file.write_all(b"new sample").unwrap();
         file.sync_all().unwrap();
-        file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
     }
     let rewritten = sample_executable_identity(&path).unwrap();
     assert_eq!(rewritten.file_index, before.file_index);
@@ -565,16 +634,29 @@ fn sample_fingerprint_detects_same_size_rewrite_and_same_path_replacement() {
 }
 
 const GUI_OS_ENV: &[&str] = &[
-    "SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "USERPROFILE",
-    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP",
-    "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
 ];
 
 fn window_command(path: &Path, args: &[String], secret_env: &[String]) -> Res<Command> {
     let mut command = Command::new(path);
     command.env_clear();
     for &key in GUI_OS_ENV {
-        if secret_env.iter().any(|secret| secret.eq_ignore_ascii_case(key)) {
+        if secret_env
+            .iter()
+            .any(|secret| secret.eq_ignore_ascii_case(key))
+        {
             continue;
         }
         if let Some(value) = std::env::var_os(key) {
@@ -648,13 +730,32 @@ pub(crate) fn spawn_process(
     has_stdin: bool,
     secret_env: &[String],
 ) -> Res<Child> {
-    process_command(p, args, ProcessInput::Text(env_input), has_stdin, secret_env)?
-        .spawn().map_err(|e| format!("无法启动指令：{e}"))
+    process_command(
+        p,
+        args,
+        ProcessInput::Text(env_input),
+        has_stdin,
+        secret_env,
+    )?
+    .spawn()
+    .map_err(|e| format!("无法启动指令：{e}"))
 }
 
-pub(crate) fn spawn_file_shortcut(p: &Path, args: &[String], json: &str, secret_env: &[String]) -> Res<Child> {
-    process_command(p, args, ProcessInput::ShortcutFiles(json), false, secret_env)?
-        .spawn().map_err(|e| format!("无法启动指令：{e}"))
+pub(crate) fn spawn_file_shortcut(
+    p: &Path,
+    args: &[String],
+    json: &str,
+    secret_env: &[String],
+) -> Res<Child> {
+    process_command(
+        p,
+        args,
+        ProcessInput::ShortcutFiles(json),
+        false,
+        secret_env,
+    )?
+    .spawn()
+    .map_err(|e| format!("无法启动指令：{e}"))
 }
 
 fn process_command(
@@ -665,8 +766,11 @@ fn process_command(
     secret_env: &[String],
 ) -> Res<Command> {
     if let ProcessInput::ShortcutFiles(json) = &input {
-        if !core::supported_file_shortcut(p) || has_stdin || json.is_empty()
-            || json.contains('\0') || json.encode_utf16().count() > SHORTCUT_FILES_JSON_MAX_UNITS
+        if !core::supported_file_shortcut(p)
+            || has_stdin
+            || json.is_empty()
+            || json.contains('\0')
+            || json.encode_utf16().count() > SHORTCUT_FILES_JSON_MAX_UNITS
         {
             return Err("文件输入只能交给本地 PS1 或 EXE，且不得超过传入上限。".into());
         }
@@ -711,10 +815,15 @@ fn process_command(
         cmd.env_remove(key);
     }
     // Absent data must not inherit leftover values of either reserved name.
-    cmd.env_remove("QINGDOCK_INPUT").env_remove(SHORTCUT_FILES_ENV);
+    cmd.env_remove("QINGDOCK_INPUT")
+        .env_remove(SHORTCUT_FILES_ENV);
     match input {
-        ProcessInput::Text(Some(value)) => { cmd.env("QINGDOCK_INPUT", value); }
-        ProcessInput::ShortcutFiles(json) => { cmd.env(SHORTCUT_FILES_ENV, json); }
+        ProcessInput::Text(Some(value)) => {
+            cmd.env("QINGDOCK_INPUT", value);
+        }
+        ProcessInput::ShortcutFiles(json) => {
+            cmd.env(SHORTCUT_FILES_ENV, json);
+        }
         ProcessInput::Text(None) => {}
     }
     cmd.current_dir(p.parent().ok_or("指令无父目录。")?)
@@ -732,8 +841,14 @@ fn process_command(
 const PROCESS_CANCELLED: &str = "指令已取消。其另行启动的进程不一定退出。";
 const PROCESS_TIMED_OUT: &str = "指令执行超时。其另行启动的进程不一定退出。";
 
-pub(crate) fn collect_process(child: Child, stdin: Option<Vec<u8>>, stop: &AtomicBool) -> Res<String> {
-    collect_process_with_deadline(child, stdin, stop, |elapsed| elapsed > Duration::from_secs(60))
+pub(crate) fn collect_process(
+    child: Child,
+    stdin: Option<Vec<u8>>,
+    stop: &AtomicBool,
+) -> Res<String> {
+    collect_process_with_deadline(child, stdin, stop, |elapsed| {
+        elapsed > Duration::from_secs(60)
+    })
 }
 
 fn collect_process_with_deadline(
@@ -781,7 +896,9 @@ fn collect_process_with_deadline(
             }
             break Ok(status);
         }
-        if !stdout_progress && !stderr_progress { thread::sleep(Duration::from_millis(15)); }
+        if !stdout_progress && !stderr_progress {
+            thread::sleep(Duration::from_millis(15));
+        }
     };
     let mut stdout = captured_out.render(outcome.is_ok());
     let stderr = captured_err.render(outcome.is_ok());
@@ -892,7 +1009,12 @@ pub fn copy(h: HWND, s: &str) -> Res<()> {
     put_formats(&[(13, b)])
 }
 /// Do not let a delayed write replace a more recent explicit clipboard action.
-pub fn copy_if_unchanged(h: HWND, s: &str, expected_sequence: u32, is_current: impl Fn() -> bool) -> Res<()> {
+pub fn copy_if_unchanged(
+    h: HWND,
+    s: &str,
+    expected_sequence: u32,
+    is_current: impl Fn() -> bool,
+) -> Res<()> {
     if !is_current() {
         return Err("选区已改变，没有复制旧内容。".into());
     }
@@ -988,7 +1110,10 @@ const DOCUMENT_EMBEDDED_OBJECT: &str = "接口返回对象占位符，选区未�
 /// These are this broker's fixed outcomes from a normal, initially attested
 /// Document. A protected, unknown or focus-unverified source cannot opt in.
 pub(crate) fn document_failure_allows_manual_recovery(error: &str) -> bool {
-    matches!(error, DOCUMENT_INTERFACE_UNAVAILABLE | DOCUMENT_RANGE_UNVERIFIED | DOCUMENT_EMBEDDED_OBJECT)
+    matches!(
+        error,
+        DOCUMENT_INTERFACE_UNAVAILABLE | DOCUMENT_RANGE_UNVERIFIED | DOCUMENT_EMBEDDED_OBJECT
+    )
 }
 
 // This classification reports only outcomes already known to the original
@@ -1030,13 +1155,34 @@ macro_rules! smoke_uia_codes {
 }
 
 smoke_uia_codes!(SmokeUiaStage {
-    Unseen, Admission, DispatchThread, NativeFocusBefore, ComInit, Automation,
-    UiaFocus, Ancestry, TextPattern, GetSelection, ReadRanges, UiaFocusRecheck,
-    ComCleanup, NativeFocusAfter,
+    Unseen,
+    Admission,
+    DispatchThread,
+    NativeFocusBefore,
+    ComInit,
+    Automation,
+    UiaFocus,
+    Ancestry,
+    TextPattern,
+    GetSelection,
+    ReadRanges,
+    UiaFocusRecheck,
+    ComCleanup,
+    NativeFocusAfter,
 });
 smoke_uia_codes!(SmokeUiaOutcome {
-    NoReceipt, LeaseBusy, SpawnFailed, Timeout, Disconnected, FocusChanged,
-    Found, Empty, Password, Unsupported, Unknown, UnverifiedEmpty,
+    NoReceipt,
+    LeaseBusy,
+    SpawnFailed,
+    Timeout,
+    Disconnected,
+    FocusChanged,
+    Found,
+    Empty,
+    Password,
+    Unsupported,
+    Unknown,
+    UnverifiedEmpty,
 });
 
 impl SmokeUiaOutcome {
@@ -1048,8 +1194,11 @@ impl SmokeUiaOutcome {
             Selection::Password => Self::Password,
             Selection::Unsupported => Self::Unsupported,
             Selection::TimedOut => Self::Timeout,
-            Selection::Unknown | Selection::FocusUnverified | Selection::RangeUnavailable
-            | Selection::Incomplete | Selection::DocumentUnreadable(_) => Self::Unknown,
+            Selection::Unknown
+            | Selection::FocusUnverified
+            | Selection::RangeUnavailable
+            | Selection::Incomplete
+            | Selection::DocumentUnreadable(_) => Self::Unknown,
             Selection::Busy => Self::LeaseBusy,
         }
     }
@@ -1068,20 +1217,30 @@ impl SmokeUiaTrace {
     fn mark(trace: Option<&Self>, phase: SmokeUiaStage) {
         if let Some(trace) = trace {
             let worker = trace.worker.load(Ordering::Relaxed);
-            trace.worker.store((worker & !0xff) | phase as u32, Ordering::Release);
+            trace
+                .worker
+                .store((worker & !0xff) | phase as u32, Ordering::Release);
         }
     }
 
     fn candidate(&self, outcome: SmokeUiaOutcome) {
         let phase = self.worker.load(Ordering::Relaxed) & 0xff;
-        self.worker.store(((outcome as u32) << 16) | (phase << 8) | phase, Ordering::Release);
+        self.worker.store(
+            ((outcome as u32) << 16) | (phase << 8) | phase,
+            Ordering::Release,
+        );
     }
 
     fn receive(&self, outcome: SmokeUiaOutcome, waited: Option<Duration>) {
         let worker = self.worker.load(Ordering::Acquire);
         // The encoded wait is 0 when no wait was started, otherwise ms + 1.
-        let elapsed = waited.map_or(0, |time| time.as_millis().min(u16::MAX as u128 - 1) as u64 + 1);
-        self.receipt.store((elapsed << 32) | (u64::from(worker) << 8) | outcome as u64, Ordering::Release);
+        let elapsed = waited.map_or(0, |time| {
+            time.as_millis().min(u16::MAX as u128 - 1) as u64 + 1
+        });
+        self.receipt.store(
+            (elapsed << 32) | (u64::from(worker) << 8) | outcome as u64,
+            Ordering::Release,
+        );
     }
 
     pub(crate) fn has_receipt(&self) -> bool {
@@ -1090,12 +1249,19 @@ impl SmokeUiaTrace {
 
     pub(crate) fn summary(&self) -> String {
         let receipt = self.receipt.load(Ordering::Acquire);
-        let worker = if receipt == 0 { self.worker.load(Ordering::Acquire) }
-            else { (receipt as u32) >> 8 };
+        let worker = if receipt == 0 {
+            self.worker.load(Ordering::Acquire)
+        } else {
+            (receipt as u32) >> 8
+        };
         let elapsed_ms = (receipt >> 32).checked_sub(1);
-        format!("wait={} elapsed_ms={elapsed_ms:?} phase={} candidate={} candidate_phase={}",
-            SmokeUiaOutcome::name(receipt as u8), SmokeUiaStage::name(worker as u8),
-            SmokeUiaOutcome::name((worker >> 16) as u8), SmokeUiaStage::name((worker >> 8) as u8))
+        format!(
+            "wait={} elapsed_ms={elapsed_ms:?} phase={} candidate={} candidate_phase={}",
+            SmokeUiaOutcome::name(receipt as u8),
+            SmokeUiaStage::name(worker as u8),
+            SmokeUiaOutcome::name((worker >> 16) as u8),
+            SmokeUiaStage::name((worker >> 8) as u8)
+        )
     }
 }
 
@@ -1145,9 +1311,13 @@ fn scoped_text_selection(candidates: impl IntoIterator<Item = (bool, Selection)>
     }
 }
 
-unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&SmokeUiaTrace>) -> Selection {
+unsafe fn text_pattern_selection(
+    el: &IUIAutomationElement,
+    trace: Option<&SmokeUiaTrace>,
+) -> Selection {
     SmokeUiaTrace::mark(trace, SmokeUiaStage::TextPattern);
-    let Ok(pattern): Result<IUIAutomationTextPattern, _> = el.GetCurrentPatternAs(UIA_TextPatternId)
+    let Ok(pattern): Result<IUIAutomationTextPattern, _> =
+        el.GetCurrentPatternAs(UIA_TextPatternId)
     else {
         return Selection::Unsupported;
     };
@@ -1160,7 +1330,10 @@ unsafe fn text_pattern_selection(el: &IUIAutomationElement, trace: Option<&Smoke
         return Selection::RangeUnavailable;
     };
     bounded_uia_selection(count, |i, limit| {
-        ranges.GetElement(i).and_then(|r| r.GetText(limit as i32)).ok()
+        ranges
+            .GetElement(i)
+            .and_then(|r| r.GetText(limit as i32))
+            .ok()
     })
 }
 
@@ -1177,7 +1350,11 @@ fn bounded_uia_selection<T: std::ops::Deref<Target = [u16]>>(
         let Some(part) = read(i, remaining) else {
             // Preserve the existing fallback for an unavailable first range.
             // Once any range was read, a failure means the group is incomplete.
-            return if i == 0 { Selection::RangeUnavailable } else { Selection::Incomplete };
+            return if i == 0 {
+                Selection::RangeUnavailable
+            } else {
+                Selection::Incomplete
+            };
         };
         let len = part.len();
         // A filled bounded request cannot establish the end of the range.
@@ -1198,46 +1375,82 @@ fn bounded_uia_selection<T: std::ops::Deref<Target = [u16]>>(
 }
 
 fn bind_complete_empty(focus_bound: bool) -> Selection {
-    if focus_bound { Selection::ConfirmedEmpty } else { Selection::Empty }
+    if focus_bound {
+        Selection::ConfirmedEmpty
+    } else {
+        Selection::Empty
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn complete_empty_proof_requires_a_complete_read_and_the_original_text_scope() {
-    assert!(matches!(bounded_uia_selection::<Vec<u16>>(0, |_, _| panic!("unexpected range")),
-        Selection::ConfirmedEmpty));
-    assert!(matches!(bounded_uia_selection(1, |_, _| Some(" \t".encode_utf16().collect::<Vec<_>>())),
-        Selection::ConfirmedEmpty));
-    assert!(matches!(scoped_text_selection([(false, Selection::ConfirmedEmpty)]), Selection::Empty));
-    assert!(matches!(scoped_text_selection([(true, Selection::ConfirmedEmpty)]), Selection::ConfirmedEmpty));
+    assert!(matches!(
+        bounded_uia_selection::<Vec<u16>>(0, |_, _| panic!("unexpected range")),
+        Selection::ConfirmedEmpty
+    ));
+    assert!(matches!(
+        bounded_uia_selection(1, |_, _| Some(" \t".encode_utf16().collect::<Vec<_>>())),
+        Selection::ConfirmedEmpty
+    ));
+    assert!(matches!(
+        scoped_text_selection([(false, Selection::ConfirmedEmpty)]),
+        Selection::Empty
+    ));
+    assert!(matches!(
+        scoped_text_selection([(true, Selection::ConfirmedEmpty)]),
+        Selection::ConfirmedEmpty
+    ));
     assert!(matches!(bind_complete_empty(false), Selection::Empty));
-    assert!(matches!(bind_complete_empty(true), Selection::ConfirmedEmpty));
+    assert!(matches!(
+        bind_complete_empty(true),
+        Selection::ConfirmedEmpty
+    ));
 }
 
 #[cfg(test)]
 #[test]
 fn bounded_uia_rejects_omitted_ranges_full_budget_and_failed_suffix() {
     for count in [-1, 65] {
-        assert!(matches!(bounded_uia_selection::<Vec<u16>>(count, |_, _| panic!("read an incomplete group")),
-            Selection::Incomplete));
+        assert!(matches!(
+            bounded_uia_selection::<Vec<u16>>(count, |_, _| panic!("read an incomplete group")),
+            Selection::Incomplete
+        ));
     }
-    assert!(matches!(bounded_uia_selection(64, |i, _| Some(vec![if i == 63 { b'z' } else { b'x' } as u16])),
-        Selection::Found(text) if text == format!("{}z", "x".repeat(63))));
+    assert!(
+        matches!(bounded_uia_selection(64, |i, _| Some(vec![if i == 63 { b'z' } else { b'x' } as u16])),
+        Selection::Found(text) if text == format!("{}z", "x".repeat(63)))
+    );
     for unit in [32, b'x' as u16] {
         for extra in [0, 1] {
-            assert!(matches!(bounded_uia_selection(1, |_, limit| Some(vec![unit; limit + extra])),
-                Selection::Incomplete));
+            assert!(matches!(
+                bounded_uia_selection(1, |_, limit| Some(vec![unit; limit + extra])),
+                Selection::Incomplete
+            ));
         }
     }
-    assert!(matches!(bounded_uia_selection(2, |i, _| (i == 0).then(|| vec![b'x' as u16])),
-        Selection::Incomplete));
-    assert!(matches!(bounded_uia_selection::<Vec<u16>>(1, |_, _| None), Selection::RangeUnavailable));
+    assert!(matches!(
+        bounded_uia_selection(2, |i, _| (i == 0).then(|| vec![b'x' as u16])),
+        Selection::Incomplete
+    ));
+    assert!(matches!(
+        bounded_uia_selection::<Vec<u16>>(1, |_, _| None),
+        Selection::RangeUnavailable
+    ));
     for malformed in [vec![0xd800], vec![b'x' as u16, 0, b'y' as u16]] {
-        assert!(matches!(bounded_uia_selection(1, |_, _| Some(malformed.clone())), Selection::Incomplete));
+        assert!(matches!(
+            bounded_uia_selection(1, |_, _| Some(malformed.clone())),
+            Selection::Incomplete
+        ));
     }
-    let candidates = std::iter::once((false, Selection::Incomplete))
-        .chain(std::iter::once_with(|| panic!("replaced an incomplete capture with an ancestor")));
-    assert!(matches!(scoped_text_selection(candidates), Selection::Incomplete));
+    let candidates =
+        std::iter::once((false, Selection::Incomplete)).chain(std::iter::once_with(|| {
+            panic!("replaced an incomplete capture with an ancestor")
+        }));
+    assert!(matches!(
+        scoped_text_selection(candidates),
+        Selection::Incomplete
+    ));
 }
 
 #[cfg(test)]
@@ -1245,7 +1458,10 @@ fn bounded_uia_rejects_omitted_ranges_full_budget_and_failed_suffix() {
 fn bounded_uia_joins_complete_ranges_with_verbatim_utf16() {
     let parts = [" 甲🦊\r\n", "乙\t "].map(|part| part.encode_utf16().collect::<Vec<_>>());
     let selected = bounded_uia_selection(2, |i, limit| {
-        assert_eq!(limit, core::MAX_TEXT - if i == 0 { 0 } else { parts[0].len() });
+        assert_eq!(
+            limit,
+            core::MAX_TEXT - if i == 0 { 0 } else { parts[0].len() }
+        );
         Some(parts[i as usize].as_slice())
     });
     assert!(matches!(selected, Selection::Found(text) if text == " 甲🦊\r\n乙\t "));
@@ -1254,20 +1470,49 @@ fn bounded_uia_joins_complete_ranges_with_verbatim_utf16() {
 #[cfg(test)]
 #[test]
 fn copied_selection_requires_a_terminator_within_the_budget_and_valid_utf16() {
-    let encode = |units: &[u16]| units.iter().copied().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let encode = |units: &[u16]| {
+        units
+            .iter()
+            .copied()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
     let exact = " 甲🦊\r\n乙\t ";
-    assert_eq!(decode_copied_selection(&encode(&wide(exact))), Ok((Some(exact.into()), false)));
-    assert_eq!(decode_copied_selection(&[b' ', 0, b'\t', 0, 0, 0]), Ok((None, true)));
+    assert_eq!(
+        decode_copied_selection(&encode(&wide(exact))),
+        Ok((Some(exact.into()), false))
+    );
+    assert_eq!(
+        decode_copied_selection(&[b' ', 0, b'\t', 0, 0, 0]),
+        Ok((None, true))
+    );
     assert_eq!(decode_copied_selection(&[0, 0]), Ok((None, true)));
-    assert_eq!(decode_copied_selection(&[b'x', 0, 0, 0, 0xff]), Ok((Some("x".into()), false)));
-    for malformed in [&[][..], &[b' ', 0, b'\t', 0], &[b'x', 0, 0], &[0, 0xd8, 0, 0]] {
-        assert_eq!(decode_copied_selection(malformed), Err(INCOMPLETE_SELECTION.into()));
+    assert_eq!(
+        decode_copied_selection(&[b'x', 0, 0, 0, 0xff]),
+        Ok((Some("x".into()), false))
+    );
+    for malformed in [
+        &[][..],
+        &[b' ', 0, b'\t', 0],
+        &[b'x', 0, 0],
+        &[0, 0xd8, 0, 0],
+    ] {
+        assert_eq!(
+            decode_copied_selection(malformed),
+            Err(INCOMPLETE_SELECTION.into())
+        );
     }
     let mut units = vec![b'x' as u16; core::MAX_TEXT + 1];
     units.push(0);
-    assert_eq!(decode_copied_selection(&encode(&units)), Err(INCOMPLETE_SELECTION.into()));
+    assert_eq!(
+        decode_copied_selection(&encode(&units)),
+        Err(INCOMPLETE_SELECTION.into())
+    );
     units[core::MAX_TEXT] = 0;
-    assert_eq!(decode_copied_selection(&encode(&units)), Ok((Some("x".repeat(core::MAX_TEXT)), false)));
+    assert_eq!(
+        decode_copied_selection(&encode(&units)),
+        Ok((Some("x".repeat(core::MAX_TEXT)), false))
+    );
 }
 
 fn access_budget_open(deadline: Option<Instant>) -> bool {
@@ -1283,10 +1528,15 @@ unsafe fn focused_path(
     focused: &IUIAutomationElement,
     deadline: Option<Instant>,
 ) -> Result<(Vec<IUIAutomationElement>, HWND), Selection> {
-    if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
-    let root = automation.ElementFromHandle(windows::Win32::Foundation::HWND(source))
+    if !access_budget_open(deadline) {
+        return Err(Selection::TimedOut);
+    }
+    let root = automation
+        .ElementFromHandle(windows::Win32::Foundation::HWND(source))
         .map_err(|_| Selection::Unknown)?;
-    if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
+    if !access_budget_open(deadline) {
+        return Err(Selection::TimedOut);
+    }
     let walker = automation.RawViewWalker().map_err(|_| Selection::Unknown)?;
     let mut path = Vec::new();
     let mut current = focused.clone();
@@ -1295,19 +1545,36 @@ unsafe fn focused_path(
     // document). Prove it belongs to the captured foreground window before
     // reading a single range. Never search sibling trees, tabs or the pointer.
     for _ in 0..MAX_UIA_FOCUS_ANCESTORS {
-        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
-        let hwnd = current.CurrentNativeWindowHandle().map_err(|_| Selection::Unknown)?.0;
+        if !access_budget_open(deadline) {
+            return Err(Selection::TimedOut);
+        }
+        let hwnd = current
+            .CurrentNativeWindowHandle()
+            .map_err(|_| Selection::Unknown)?
+            .0;
         if !hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) != source {
             return Err(Selection::Unknown);
         }
-        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
-        if current.CurrentIsPassword().map_err(|_| Selection::Unknown)?.as_bool() {
+        if !access_budget_open(deadline) {
+            return Err(Selection::TimedOut);
+        }
+        if current
+            .CurrentIsPassword()
+            .map_err(|_| Selection::Unknown)?
+            .as_bool()
+        {
             return Err(Selection::Password);
         }
-        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
-        let is_root = automation.CompareElements(&current, &root)
-            .map_err(|_| Selection::Unknown)?.as_bool();
-        if !access_budget_open(deadline) { return Err(Selection::TimedOut); }
+        if !access_budget_open(deadline) {
+            return Err(Selection::TimedOut);
+        }
+        let is_root = automation
+            .CompareElements(&current, &root)
+            .map_err(|_| Selection::Unknown)?
+            .as_bool();
+        if !access_budget_open(deadline) {
+            return Err(Selection::TimedOut);
+        }
         if nearest_window.is_null() && (!is_root || path.is_empty()) {
             nearest_window = hwnd;
         }
@@ -1319,7 +1586,9 @@ unsafe fn focused_path(
             }
             return Ok((path, nearest_window));
         }
-        let parent = walker.GetParentElement(&current).map_err(|_| Selection::Unknown)?;
+        let parent = walker
+            .GetParentElement(&current)
+            .map_err(|_| Selection::Unknown)?;
         path.push(current);
         current = parent;
     }
@@ -1352,7 +1621,15 @@ struct Ia2TextVtable {
     _add_selection: unsafe extern "system" fn(Ia2This, i32, i32) -> HRESULT,
     _attributes: unsafe extern "system" fn(Ia2This, i32, *mut i32, *mut i32, *mut BSTR) -> HRESULT,
     _caret_offset: unsafe extern "system" fn(Ia2This, *mut i32) -> HRESULT,
-    _character_extents: unsafe extern "system" fn(Ia2This, i32, i32, *mut i32, *mut i32, *mut i32, *mut i32) -> HRESULT,
+    _character_extents: unsafe extern "system" fn(
+        Ia2This,
+        i32,
+        i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> HRESULT,
     selection_count: unsafe extern "system" fn(Ia2This, *mut i32) -> HRESULT,
     _offset_at_point: unsafe extern "system" fn(Ia2This, i32, i32, i32, *mut i32) -> HRESULT,
     selection: unsafe extern "system" fn(Ia2This, i32, *mut i32, *mut i32) -> HRESULT,
@@ -1360,7 +1637,12 @@ struct Ia2TextVtable {
 }
 
 fn ia2_has_fallback(document: bool, native_focus_matches: bool, selected: &Selection) -> bool {
-    document && native_focus_matches && matches!(selected, Selection::Unsupported | Selection::RangeUnavailable)
+    document
+        && native_focus_matches
+        && matches!(
+            selected,
+            Selection::Unsupported | Selection::RangeUnavailable
+        )
 }
 
 fn ia2_range_len(start: i32, end: i32) -> Option<usize> {
@@ -1374,18 +1656,25 @@ fn exact_ia2_range_text(start: i32, end: i32, text: &[u16]) -> Result<String, Do
         return Err(RangeUnverified);
     }
     let decoded = String::from_utf16(text).map_err(|_| RangeUnverified)?;
-    if decoded.contains('\u{fffc}') { return Err(EmbeddedObject); }
+    if decoded.contains('\u{fffc}') {
+        return Err(EmbeddedObject);
+    }
     non_blank_selection(decoded).ok_or(RangeUnverified)
 }
 
 impl Ia2Text {
     unsafe fn single_range(&self, deadline: Instant) -> Option<(i32, i32)> {
         let mut count = 0;
-        if Instant::now() >= deadline || (self.vtable().selection_count)(self.as_raw(), &mut count).0 != 0 || count != 1 {
+        if Instant::now() >= deadline
+            || (self.vtable().selection_count)(self.as_raw(), &mut count).0 != 0
+            || count != 1
+        {
             return None;
         }
         let (mut start, mut end) = (-1, -1);
-        if Instant::now() >= deadline || (self.vtable().selection)(self.as_raw(), 0, &mut start, &mut end).0 != 0 {
+        if Instant::now() >= deadline
+            || (self.vtable().selection)(self.as_raw(), 0, &mut start, &mut end).0 != 0
+        {
             return None;
         }
         ia2_range_len(start, end).map(|_| (start, end))
@@ -1402,56 +1691,89 @@ struct Ia2Capture<'a> {
 }
 
 impl Ia2Capture<'_> {
-    fn within_budget(&self) -> bool { Instant::now() < self.deadline }
+    fn within_budget(&self) -> bool {
+        Instant::now() < self.deadline
+    }
 
     unsafe fn current_focus(&self) -> Option<IUIAutomationElement> {
-        if !self.within_budget() || !same_capture_focus(self.source, self.native_focus) { return None; }
+        if !self.within_budget() || !same_capture_focus(self.source, self.native_focus) {
+            return None;
+        }
         let focus = self.automation.GetFocusedElement().ok()?;
-        (self.within_budget() && self.automation.CompareElements(self.uia_focus, &focus).ok()?.as_bool()
-            && self.within_budget() && same_capture_focus(self.source, self.native_focus)).then_some(focus)
+        (self.within_budget()
+            && self
+                .automation
+                .CompareElements(self.uia_focus, &focus)
+                .ok()?
+                .as_bool()
+            && self.within_budget()
+            && same_capture_focus(self.source, self.native_focus))
+        .then_some(focus)
     }
 
     unsafe fn current_document(&self) -> Option<()> {
         let focus = self.current_focus()?;
         // Re-attest the actual text boundary; a same-window but different
         // document is not sufficient. Password checks are part of focused_path.
-        let (path, nearest) = focused_path(self.automation, self.source, &focus, Some(self.deadline)).ok()?;
-        if nearest != self.native_focus { return None; }
+        let (path, nearest) =
+            focused_path(self.automation, self.source, &focus, Some(self.deadline)).ok()?;
+        if nearest != self.native_focus {
+            return None;
+        }
         for element in &path {
-            if !self.within_budget() { return None; }
+            if !self.within_budget() {
+                return None;
+            }
             let role = element.CurrentControlType().ok()?;
-            if role == UIA_EditControlTypeId { return None; }
+            if role == UIA_EditControlTypeId {
+                return None;
+            }
             if role == UIA_DocumentControlTypeId {
                 return (self.within_budget()
-                    && self.automation.CompareElements(self.document, element).ok()?.as_bool()
-                    && self.within_budget() && same_capture_focus(self.source, self.native_focus)).then_some(());
+                    && self
+                        .automation
+                        .CompareElements(self.document, element)
+                        .ok()?
+                        .as_bool()
+                    && self.within_budget()
+                    && same_capture_focus(self.source, self.native_focus))
+                .then_some(());
             }
         }
         None
     }
 
     unsafe fn read(&self) -> Result<String, DocumentReadIssue> {
-        use DocumentReadIssue::{BudgetEnded, FocusUnverified, InterfaceUnavailable, RangeUnverified};
+        use DocumentReadIssue::{
+            BudgetEnded, FocusUnverified, InterfaceUnavailable, RangeUnverified,
+        };
         let check_budget = || self.within_budget().then_some(()).ok_or(BudgetEnded);
         self.current_focus().ok_or(FocusUnverified)?;
-        let legacy: IUIAutomationLegacyIAccessiblePattern = self.document
-            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId).map_err(|_| InterfaceUnavailable)?;
+        let legacy: IUIAutomationLegacyIAccessiblePattern = self
+            .document
+            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
+            .map_err(|_| InterfaceUnavailable)?;
         // Nonzero child IDs can name a different object represented by this MSAA server.
         check_budget()?;
-        if legacy.CurrentChildId().map_err(|_| InterfaceUnavailable)? != 0 { return Err(InterfaceUnavailable); }
+        if legacy.CurrentChildId().map_err(|_| InterfaceUnavailable)? != 0 {
+            return Err(InterfaceUnavailable);
+        }
         check_budget()?;
         let accessible = legacy.GetIAccessible().map_err(|_| InterfaceUnavailable)?; // No proxy.
         check_budget()?;
         let services: IServiceProvider = accessible.cast().map_err(|_| InterfaceUnavailable)?;
         check_budget()?;
-        let object: Ia2Object = services.QueryService(&IAccessible::IID).map_err(|_| InterfaceUnavailable)?;
+        // Chromium exposes IAccessible2 through the IA2 service identifier.
+        // Older providers used the IAccessible identifier instead, so keep a
+        // compatibility fallback for those servers. The UIA document element
+        // and the focus/document rechecks below remain the source binding.
+        let object: Ia2Object = services
+            .QueryService(&Ia2Object::IID)
+            .or_else(|_| services.QueryService(&IAccessible::IID))
+            .map_err(|_| InterfaceUnavailable)?;
         check_budget()?;
         let text: Ia2Text = object.cast().map_err(|_| InterfaceUnavailable)?;
         check_budget()?;
-        let native_id: IUnknown = accessible.cast().map_err(|_| InterfaceUnavailable)?;
-        check_budget()?;
-        let text_id: IUnknown = text.cast().map_err(|_| InterfaceUnavailable)?;
-        if native_id.as_raw() != text_id.as_raw() { return Err(InterfaceUnavailable); }
         let (start, end) = text.single_range(self.deadline).ok_or(RangeUnverified)?;
         self.current_document().ok_or(FocusUnverified)?;
         let mut selected = BSTR::new();
@@ -1460,20 +1782,28 @@ impl Ia2Capture<'_> {
         }
         let result = exact_ia2_range_text(start, end, &selected)?;
         // Nothing from an old receipt is published if the range or document changed.
-        if text.single_range(self.deadline) != Some((start, end)) { return Err(RangeUnverified); }
+        if text.single_range(self.deadline) != Some((start, end)) {
+            return Err(RangeUnverified);
+        }
         self.current_document().ok_or(FocusUnverified)?;
         Ok(result)
     }
 }
 
 fn accessibility(
-    source: HWND, native_focus: HWND, ia2_deadline: Option<Instant>, trace: Option<&SmokeUiaTrace>,
-    legacy_empty_ready: &AtomicBool, deadline: Instant,
+    source: HWND,
+    native_focus: HWND,
+    ia2_deadline: Option<Instant>,
+    trace: Option<&SmokeUiaTrace>,
+    legacy_empty_ready: &AtomicBool,
+    deadline: Instant,
 ) -> Selection {
     unsafe {
         SmokeUiaTrace::mark(trace, SmokeUiaStage::ComInit);
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-            if let Some(trace) = trace { trace.candidate(SmokeUiaOutcome::Unknown); }
+            if let Some(trace) = trace {
+                trace.candidate(SmokeUiaOutcome::Unknown);
+            }
             return Selection::Unknown;
         }
         let res = (|| -> Option<Selection> {
@@ -1481,7 +1811,9 @@ fn accessibility(
             let u: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocus);
-            let Ok(focused) = u.GetFocusedElement() else { return Some(Selection::FocusUnverified); };
+            let Ok(focused) = u.GetFocusedElement() else {
+                return Some(Selection::FocusUnverified);
+            };
             SmokeUiaTrace::mark(trace, SmokeUiaStage::Ancestry);
             let (path, nearest_window) = match focused_path(&u, source, &focused, Some(deadline)) {
                 Ok(path) => path,
@@ -1494,19 +1826,34 @@ fn accessibility(
             }
             let mut document = None;
             let selected = scoped_text_selection(path.iter().map(|element| {
-                if Instant::now() >= deadline { return (true, Selection::TimedOut); }
+                if Instant::now() >= deadline {
+                    return (true, Selection::TimedOut);
+                }
                 let Ok(role) = element.CurrentControlType() else {
                     return (true, Selection::Unknown);
                 };
-                if Instant::now() >= deadline { return (true, Selection::TimedOut); }
-                if role == UIA_DocumentControlTypeId { document = Some(element); }
-                let at_text_boundary = role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
+                if Instant::now() >= deadline {
+                    return (true, Selection::TimedOut);
+                }
+                if role == UIA_DocumentControlTypeId {
+                    document = Some(element);
+                }
+                let at_text_boundary =
+                    role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
                 (at_text_boundary, text_pattern_selection(element, trace))
             }));
             if let Some((deadline, document)) = ia2_deadline.zip(document) {
-                let native_focus_matches = !native_focus.is_null() && nearest_window == native_focus;
+                let native_focus_matches =
+                    !native_focus.is_null() && nearest_window == native_focus;
                 if ia2_has_fallback(true, native_focus_matches, &selected) {
-                    let capture = Ia2Capture { automation: &u, source, native_focus, uia_focus: &focused, document, deadline };
+                    let capture = Ia2Capture {
+                        automation: &u,
+                        source,
+                        native_focus,
+                        uia_focus: &focused,
+                        document,
+                        deadline,
+                    };
                     // This exposes only an outcome of calls already made. Do
                     // not retry, inspect another document, or identify an app.
                     return Some(match capture.read() {
@@ -1517,19 +1864,26 @@ fn accessibility(
                     });
                 }
                 if ia2_has_fallback(true, true, &selected) {
-                    return Some(Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified));
+                    return Some(Selection::DocumentUnreadable(
+                        DocumentReadIssue::FocusUnverified,
+                    ));
                 }
             }
             if matches!(selected, Selection::ConfirmedEmpty) {
                 // An empty range is not yet tied to the original focused element.
                 // If the recheck stalls, report that uncertainty within the original
                 // budget; a late identity check cannot open the shortcut menu.
-                if Instant::now() >= deadline { return Some(Selection::TimedOut); }
+                if Instant::now() >= deadline {
+                    return Some(Selection::TimedOut);
+                }
                 legacy_empty_ready.store(true, Ordering::Release);
                 SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
-                let bound = Instant::now() < deadline && u.GetFocusedElement().is_ok_and(|current|
-                    Instant::now() < deadline && u.CompareElements(&focused, &current)
-                        .is_ok_and(|same| same.as_bool() && Instant::now() < deadline));
+                let bound = Instant::now() < deadline
+                    && u.GetFocusedElement().is_ok_and(|current| {
+                        Instant::now() < deadline
+                            && u.CompareElements(&focused, &current)
+                                .is_ok_and(|same| same.as_bool() && Instant::now() < deadline)
+                    });
                 return Some(bind_complete_empty(bound));
             }
             if matches!(selected, Selection::Found(_)) {
@@ -1542,7 +1896,10 @@ fn accessibility(
             Some(selected)
         })();
         if let Some(trace) = trace {
-            trace.candidate(res.as_ref().map_or(SmokeUiaOutcome::Unknown, SmokeUiaOutcome::selected));
+            trace.candidate(
+                res.as_ref()
+                    .map_or(SmokeUiaOutcome::Unknown, SmokeUiaOutcome::selected),
+            );
             SmokeUiaTrace::mark(Some(trace), SmokeUiaStage::ComCleanup);
         }
         CoUninitialize();
@@ -1580,11 +1937,15 @@ fn same_capture_focus(source: HWND, focused: HWND) -> bool {
 }
 
 fn edit_class_name(hwnd: HWND) -> Option<String> {
-    if hwnd.is_null() { return None; }
+    if hwnd.is_null() {
+        return None;
+    }
     unsafe {
         let mut buf = [0u16; 64];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if n == 0 || n as usize == buf.len() - 1 { return None; }
+        if n == 0 || n as usize == buf.len() - 1 {
+            return None;
+        }
         Some(String::from_utf16_lossy(&buf[..n as usize]))
     }
 }
@@ -1593,14 +1954,16 @@ fn edit_class_name(hwnd: HWND) -> Option<String> {
 /// a verified non-edit HWND.
 pub(crate) fn is_standard_text_edit(hwnd: HWND) -> Option<bool> {
     let class = edit_class_name(hwnd)?;
-    Some(["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
-        .iter().any(|name| class.eq_ignore_ascii_case(name)))
+    Some(
+        ["Edit", "RichEdit20W", "RichEdit20A", "RichEdit50W"]
+            .iter()
+            .any(|name| class.eq_ignore_ascii_case(name)),
+    )
 }
 
 fn standard_edit_password(hwnd: HWND) -> Option<bool> {
-    is_standard_text_edit(hwnd)?.then(|| unsafe {
-        GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0
-    })
+    is_standard_text_edit(hwnd)?
+        .then(|| unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD as isize != 0 })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1619,9 +1982,7 @@ fn native_edit_selection(hwnd: HWND) -> EditEvidence {
         None => return EditEvidence::Unknown,
     }
     let mut range = 0;
-    if unsafe {
-        SendMessageTimeoutW(hwnd, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG, 100, &mut range)
-    } == 0
+    if unsafe { SendMessageTimeoutW(hwnd, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG, 100, &mut range) } == 0
         || range as u32 == u32::MAX
     {
         return EditEvidence::Unknown;
@@ -1636,14 +1997,29 @@ fn native_edit_selection(hwnd: HWND) -> EditEvidence {
 
 fn edit_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
     let mut result = 0;
-    (unsafe { SendMessageTimeoutW(hwnd, message, wparam, lparam,
-        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, &mut result) } != 0).then_some(result)
+    (unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            message,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            100,
+            &mut result,
+        )
+    } != 0)
+        .then_some(result)
 }
 
 fn classic_edit_range(hwnd: HWND) -> Option<(usize, usize)> {
     use windows_sys::Win32::UI::Controls::EM_GETSEL;
     let (mut start, mut end) = (u32::MAX, u32::MAX);
-    let packed = edit_message(hwnd, EM_GETSEL, (&mut start as *mut u32) as usize, (&mut end as *mut u32) as isize)? as u32;
+    let packed = edit_message(
+        hwnd,
+        EM_GETSEL,
+        (&mut start as *mut u32) as usize,
+        (&mut end as *mut u32) as isize,
+    )? as u32;
     if end != u32::MAX && start <= end {
         Some((start as usize, end as usize))
     } else {
@@ -1659,22 +2035,31 @@ fn classic_edit_selection(hwnd: HWND) -> Res<Option<Selection>> {
     {
         return Ok(None);
     }
-    if standard_edit_password(hwnd) == Some(true) { return Ok(Some(Selection::Password)); }
+    if standard_edit_password(hwnd) == Some(true) {
+        return Ok(Some(Selection::Password));
+    }
     match edit_message(hwnd, EM_GETPASSWORDCHAR, 0, 0) {
         Some(0) => {}
         Some(_) => return Ok(Some(Selection::Password)),
         None => return Ok(None),
     }
-    let Some((start, end)) = classic_edit_range(hwnd) else { return Ok(None); };
-    if start == end { return Ok(Some(Selection::ConfirmedEmpty)); }
+    let Some((start, end)) = classic_edit_range(hwnd) else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(Some(Selection::ConfirmedEmpty));
+    }
     if end - start > crate::host_input::MAX_TEXT_BYTES {
         return Ok(Some(Selection::Incomplete));
     }
     // WM_GETTEXT marshals across processes but takes a prefix. Bound that
     // prefix and retain only the exact selection, never the surrounding text.
-    if end > 256 * 1024 { return Ok(None); }
+    if end > 256 * 1024 {
+        return Ok(None);
+    }
     let mut prefix = vec![0u16; end + 1];
-    let Some(copied) = edit_message(hwnd, WM_GETTEXT, prefix.len(), prefix.as_mut_ptr() as isize) else {
+    let Some(copied) = edit_message(hwnd, WM_GETTEXT, prefix.len(), prefix.as_mut_ptr() as isize)
+    else {
         return Ok(None);
     };
     if copied != end || classic_edit_range(hwnd) != Some((start, end)) {
@@ -1696,17 +2081,33 @@ fn classic_edit_reads_only_current_selection_and_excludes_password_controls() {
 
     let prefix = "This line stays unselected.\r\n";
     let expected = "Open the settings 😀.";
-    let text = wide(&format!("{prefix}{expected}\r\nThis line stays unselected too."));
+    let text = wide(&format!(
+        "{prefix}{expected}\r\nThis line stays unselected too."
+    ));
     let class = wide("Edit");
     let create = |value: &[u16], style: u32| unsafe {
-        CreateWindowExW(0, class.as_ptr(), value.as_ptr(), WS_POPUP | style,
-            0, 0, 320, 200, null_mut(), null_mut(), GetModuleHandleW(null()), null_mut())
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            value.as_ptr(),
+            WS_POPUP | style,
+            0,
+            0,
+            320,
+            200,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null_mut(),
+        )
     };
     let edit = create(&text, ES_MULTILINE as u32);
     assert!(!edit.is_null());
     let start = prefix.encode_utf16().count();
     let end = start + expected.encode_utf16().count();
-    unsafe { SendMessageW(edit, EM_SETSEL, start, end as isize); }
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, start, end as isize);
+    }
     let mut times = Vec::new();
     for _ in 0..30 {
         let started = Instant::now();
@@ -1715,17 +2116,28 @@ fn classic_edit_reads_only_current_selection_and_excludes_password_controls() {
         assert!(matches!(selected, Some(Selection::Found(found)) if found == expected));
     }
     times.sort_unstable();
-    eprintln!("synthetic classic Edit read: samples=30 median_us={} p95_us={}", times[15], times[28]);
-    unsafe { SendMessageW(edit, EM_SETSEL, start, start as isize); }
+    eprintln!(
+        "synthetic classic Edit read: samples=30 median_us={} p95_us={}",
+        times[15], times[28]
+    );
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, start, start as isize);
+    }
     let empty = classic_edit_selection(edit).unwrap();
-    unsafe { DestroyWindow(edit); }
+    unsafe {
+        DestroyWindow(edit);
+    }
     assert!(matches!(empty, Some(Selection::ConfirmedEmpty)));
 
     let password = create(&wide("synthetic password"), ES_PASSWORD as u32);
     assert!(!password.is_null());
-    unsafe { SendMessageW(password, EM_SETSEL, 0, -1); }
+    unsafe {
+        SendMessageW(password, EM_SETSEL, 0, -1);
+    }
     let blocked = classic_edit_selection(password).unwrap();
-    unsafe { DestroyWindow(password); }
+    unsafe {
+        DestroyWindow(password);
+    }
     assert!(matches!(blocked, Some(Selection::Password)));
 }
 
@@ -1743,7 +2155,10 @@ fn send_copy_to_edit(hwnd: HWND, cancel: &AtomicBool) -> Res<bool> {
     let mut ignored = 0;
     // Settle on the verified control instead of injecting a global Ctrl+C:
     // Ctrl+C in an unrelated application may stop a command rather than copy.
-    Ok((unsafe { SendMessageTimeoutW(hwnd, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 300, &mut ignored) }) != 0)
+    Ok(
+        (unsafe { SendMessageTimeoutW(hwnd, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 300, &mut ignored) })
+            != 0,
+    )
 }
 
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
@@ -1759,7 +2174,9 @@ fn request_accessibility(
 ) -> Res<Selection> {
     if lease.swap(true, Ordering::SeqCst) {
         // Do not queue another UIA request or clear the outstanding lease.
-        if let Some(trace) = &trace { trace.receive(SmokeUiaOutcome::LeaseBusy, None); }
+        if let Some(trace) = &trace {
+            trace.receive(SmokeUiaOutcome::LeaseBusy, None);
+        }
         return Ok(Selection::Busy);
     }
     SmokeUiaTrace::mark(trace.as_deref(), SmokeUiaStage::DispatchThread);
@@ -1771,23 +2188,36 @@ fn request_accessibility(
     let ia2_deadline = allow_document_ia2.then_some(deadline);
     let legacy_empty_ready = Arc::new(AtomicBool::new(false));
     let worker_empty_ready = Arc::clone(&legacy_empty_ready);
-    if thread::Builder::new().name("qingdock-uia".into()).spawn(move || {
-        let trace = worker_trace.as_deref();
-        SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusBefore);
-        let source = source_id as HWND;
-        let focused = focused_id as HWND;
-        let result = if same_capture_focus(source, focused) {
-            let selected = accessibility(source, focused, ia2_deadline, trace, &worker_empty_ready, deadline);
-            SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusAfter);
-            same_capture_focus(source, focused).then_some(selected)
-        } else {
-            None
-        };
+    if thread::Builder::new()
+        .name("qingdock-uia".into())
+        .spawn(move || {
+            let trace = worker_trace.as_deref();
+            SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusBefore);
+            let source = source_id as HWND;
+            let focused = focused_id as HWND;
+            let result = if same_capture_focus(source, focused) {
+                let selected = accessibility(
+                    source,
+                    focused,
+                    ia2_deadline,
+                    trace,
+                    &worker_empty_ready,
+                    deadline,
+                );
+                SmokeUiaTrace::mark(trace, SmokeUiaStage::NativeFocusAfter);
+                same_capture_focus(source, focused).then_some(selected)
+            } else {
+                None
+            };
+            lease.store(false, Ordering::SeqCst);
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
         lease.store(false, Ordering::SeqCst);
-        let _ = tx.send(result);
-    }).is_err() {
-        lease.store(false, Ordering::SeqCst);
-        if let Some(trace) = &trace { trace.receive(SmokeUiaOutcome::SpawnFailed, None); }
+        if let Some(trace) = &trace {
+            trace.receive(SmokeUiaOutcome::SpawnFailed, None);
+        }
         return Err("无法开始读取选区。可手动复制并粘贴。".into());
     }
     let start = trace.as_ref().map(|_| Instant::now());
@@ -1798,7 +2228,9 @@ fn request_accessibility(
         let outcome = match &result {
             Ok(Some(selected)) => SmokeUiaOutcome::selected(selected),
             Ok(None) => SmokeUiaOutcome::FocusChanged,
-            Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => SmokeUiaOutcome::UnverifiedEmpty,
+            Err(mpsc::RecvTimeoutError::Timeout) if empty_at_timeout => {
+                SmokeUiaOutcome::UnverifiedEmpty
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => SmokeUiaOutcome::Timeout,
             Err(mpsc::RecvTimeoutError::Disconnected) => SmokeUiaOutcome::Disconnected,
         };
@@ -1820,14 +2252,38 @@ pub fn selection(
     cancel: &AtomicBool,
     confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, true, &UIA_BUSY, cancel, None, confirmed_empty)
+    selection_with_lease(
+        source_id,
+        owner_id,
+        fallback,
+        None,
+        true,
+        &UIA_BUSY,
+        cancel,
+        None,
+        confirmed_empty,
+    )
 }
 
 pub(crate) fn selection_with_smoke_trace(
-    source_id: usize, owner_id: usize, fallback: bool, cancel: &AtomicBool, trace: Arc<SmokeUiaTrace>,
+    source_id: usize,
+    owner_id: usize,
+    fallback: bool,
+    cancel: &AtomicBool,
+    trace: Arc<SmokeUiaTrace>,
     confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, fallback, None, true, &UIA_BUSY, cancel, Some(trace), confirmed_empty)
+    selection_with_lease(
+        source_id,
+        owner_id,
+        fallback,
+        None,
+        true,
+        &UIA_BUSY,
+        cancel,
+        Some(trace),
+        confirmed_empty,
+    )
 }
 
 pub(crate) fn selection_at_focus(
@@ -1836,23 +2292,60 @@ pub(crate) fn selection_at_focus(
     focused: usize,
     cancel: &AtomicBool,
 ) -> Res<Option<String>> {
-    selection_with_lease(source_id, owner_id, false, Some(focused), false, &UIA_BUSY, cancel, None, &mut false)
+    selection_with_lease(
+        source_id,
+        owner_id,
+        false,
+        Some(focused),
+        false,
+        &UIA_BUSY,
+        cancel,
+        None,
+        &mut false,
+    )
 }
 
 pub(crate) fn selection_still_matches(
-    source: usize, owner: usize, focused: usize, expected: &str, cancel: &AtomicBool, background: bool,
+    source: usize,
+    owner: usize,
+    focused: usize,
+    expected: &str,
+    cancel: &AtomicBool,
+    background: bool,
 ) -> bool {
     // A background check must not take the lease for a fresh, user-triggered read.
-    let lease = if background { &UIA_SELECTION_CHECK_BUSY } else { &UIA_BUSY };
-    selection_with_lease(source, owner, false, Some(focused), true, lease, cancel, None, &mut false)
-        .is_ok_and(|text| text.as_deref() == Some(expected))
+    let lease = if background {
+        &UIA_SELECTION_CHECK_BUSY
+    } else {
+        &UIA_BUSY
+    };
+    selection_with_lease(
+        source,
+        owner,
+        false,
+        Some(focused),
+        true,
+        lease,
+        cancel,
+        None,
+        &mut false,
+    )
+    .is_ok_and(|text| text.as_deref() == Some(expected))
 }
 
 // No independent native selection is available. Only a focus-bound, complete
 // UIA read can produce an empty Pick input; a blank observation is not one.
-fn empty_or_unavailable(selected: &Selection, fallback: bool, confirmed_empty: &mut bool) -> Res<Option<String>> {
+fn empty_or_unavailable(
+    selected: &Selection,
+    fallback: bool,
+    confirmed_empty: &mut bool,
+) -> Res<Option<String>> {
     *confirmed_empty = matches!(selected, Selection::ConfirmedEmpty);
-    if *confirmed_empty { Ok(None) } else { Err(selection_unavailable(selected, fallback).into()) }
+    if *confirmed_empty {
+        Ok(None)
+    } else {
+        Err(selection_unavailable(selected, fallback).into())
+    }
 }
 
 fn selection_with_lease(
@@ -1883,7 +2376,8 @@ fn selection_with_lease(
     if standard_edit_password(focused) == Some(true) {
         return Err("不读取密码字段。".into());
     }
-    let selected = request_accessibility(source_id, focused as usize, allow_document, lease, trace)?;
+    let selected =
+        request_accessibility(source_id, focused as usize, allow_document, lease, trace)?;
     selection_still_requested(cancel)?;
     if !same_capture_focus(source, focused) {
         return Err("前台窗口或输入位置已改变。".into());
@@ -1894,9 +2388,15 @@ fn selection_with_lease(
         // Do not turn a partially read group into a new object or an empty
         // selection by proceeding down the native edit fallback.
         Selection::Incomplete => return Err(selection_unavailable(&selected, fallback).into()),
-        Selection::Empty | Selection::ConfirmedEmpty | Selection::Unsupported | Selection::RangeUnavailable
-        | Selection::FocusUnverified | Selection::DocumentUnreadable(_) | Selection::TimedOut
-        | Selection::Unknown | Selection::Busy => {}
+        Selection::Empty
+        | Selection::ConfirmedEmpty
+        | Selection::Unsupported
+        | Selection::RangeUnavailable
+        | Selection::FocusUnverified
+        | Selection::DocumentUnreadable(_)
+        | Selection::TimedOut
+        | Selection::Unknown
+        | Selection::Busy => {}
     }
     if let Some(direct) = classic_edit_selection(focused)? {
         selection_still_requested(cancel)?;
@@ -1909,12 +2409,25 @@ fn selection_with_lease(
             _ => empty_or_unavailable(&direct, fallback, confirmed_empty),
         };
     }
-    clipboard_edit_selection(source, focused, owner, fallback, &selected, cancel, confirmed_empty)
+    clipboard_edit_selection(
+        source,
+        focused,
+        owner,
+        fallback,
+        &selected,
+        cancel,
+        confirmed_empty,
+    )
 }
 
 fn clipboard_edit_selection(
-    source: HWND, focused: HWND, owner: HWND, fallback: bool,
-    selected: &Selection, cancel: &AtomicBool, confirmed_empty: &mut bool,
+    source: HWND,
+    focused: HWND,
+    owner: HWND,
+    fallback: bool,
+    selected: &Selection,
+    cancel: &AtomicBool,
+    confirmed_empty: &mut bool,
 ) -> Res<Option<String>> {
     if !fallback {
         return empty_or_unavailable(selected, false, confirmed_empty);
@@ -1923,7 +2436,10 @@ fn clipboard_edit_selection(
     // native edit. All the existing same-focus/clipboard safeguards still apply.
     match native_edit_selection(focused) {
         EditEvidence::Password => return Err("不读取密码字段。".into()),
-        EditEvidence::Empty => { *confirmed_empty = true; return Ok(None); }
+        EditEvidence::Empty => {
+            *confirmed_empty = true;
+            return Ok(None);
+        }
         EditEvidence::Unknown => return empty_or_unavailable(selected, true, confirmed_empty),
         EditEvidence::Selected => {}
     }
@@ -1997,17 +2513,24 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         return (true, "skipped outside hosted fixture".into());
     }
     use windows_sys::Win32::UI::Controls::EM_SETSEL;
-    let value = wide("轻坞 CI 剪贴板 🦊").into_iter()
-        .flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let value = wide("轻坞 CI 剪贴板 🦊")
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
     let cancel = AtomicBool::new(false);
     let capture = |allowed| {
         selection_still_requested(&cancel)?;
-        if !same_capture_focus(source, edit) { return Err("测试选区失去焦点。".into()); }
-        let selected = request_accessibility(source as usize, edit as usize, true, &STALLED_UIA, None)?;
+        if !same_capture_focus(source, edit) {
+            return Err("测试选区失去焦点。".into());
+        }
+        let selected =
+            request_accessibility(source as usize, edit as usize, true, &STALLED_UIA, None)?;
         clipboard_edit_selection(source, edit, owner, allowed, &selected, &cancel, &mut false)
     };
     {
-        let Ok(_c) = clip(owner) else { return (false, "fixture clipboard open failed".into()); };
+        let Ok(_c) = clip(owner) else {
+            return (false, "fixture clipboard open failed".into());
+        };
         if put_formats(&[(13, value.clone())]).is_err() {
             return (false, "fixture clipboard write failed".into());
         }
@@ -2016,10 +2539,14 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let off = capture(false).is_err_and(|e| e.contains("上次"))
         && unsafe { GetClipboardSequenceNumber() == sequence };
-    unsafe { SendMessageW(edit, EM_SETSEL, 0, 0); }
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, 0, 0);
+    }
     let empty = capture(true).is_ok_and(|value| value.is_none())
         && unsafe { GetClipboardSequenceNumber() == sequence };
-    unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
     let password_blocked = unsafe {
         let style = GetWindowLongPtrW(edit, GWL_STYLE);
         SetWindowLongPtrW(edit, GWL_STYLE, style | ES_PASSWORD as isize);
@@ -2028,7 +2555,9 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         SetWindowLongPtrW(edit, GWL_STYLE, style);
         blocked
     };
-    unsafe { SendMessageW(edit, EM_SETSEL, 0, -1); }
+    unsafe {
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
     cancel.store(true, Ordering::Release);
     let canceled_request = capture(true).is_err_and(|e| e.contains("已取消"))
         && unsafe { GetClipboardSequenceNumber() == sequence };
@@ -2037,11 +2566,17 @@ pub fn smoke_busy_provider(source: HWND, edit: HWND, owner: HWND, fixture: &str)
         && unsafe { GetClipboardSequenceNumber() == sequence };
     cancel.store(false, Ordering::Release);
     let copy_result = capture(true);
-    let copied = copy_result.as_ref().is_ok_and(|value| value.as_deref() == Some(fixture));
+    let copied = copy_result
+        .as_ref()
+        .is_ok_and(|value| value.as_deref() == Some(fixture));
     let restored = unsafe {
-        let Ok(_c) = clip(owner) else { return (false, "fixture clipboard re-open failed".into()); };
+        let Ok(_c) = clip(owner) else {
+            return (false, "fixture clipboard re-open failed".into());
+        };
         let restored = read_format(13, 4096, false).is_ok_and(|bytes| bytes.starts_with(&value));
-        if restored { EmptyClipboard(); }
+        if restored {
+            EmptyClipboard();
+        }
         restored
     };
     let lease_held = STALLED_UIA.load(Ordering::SeqCst);
@@ -2057,16 +2592,24 @@ pub(crate) fn smoke_copied_answer_matches(owner: HWND, sequence: u32, expected: 
     if std::env::var_os("QINGDOCK_CI_CAPTURE").is_none()
         || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
         || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
-        || expected.len() > core::MAX_ANSWER * 2 || expected.contains('\0')
+        || expected.len() > core::MAX_ANSWER * 2
+        || expected.contains('\0')
     {
         return false;
     }
-    let Ok(_clip) = clip(owner) else { return false; };
-    if sequence == 0 || unsafe { GetClipboardSequenceNumber() != sequence || GetClipboardOwner() != owner } {
+    let Ok(_clip) = clip(owner) else {
+        return false;
+    };
+    if sequence == 0
+        || unsafe { GetClipboardSequenceNumber() != sequence || GetClipboardOwner() != owner }
+    {
         return false;
     }
     // Compare through the terminator; GlobalSize may also include padding.
-    let bytes: Vec<_> = wide(expected).into_iter().flat_map(u16::to_le_bytes).collect();
+    let bytes: Vec<_> = wide(expected)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
     read_format(13, bytes.len(), true).is_ok_and(|got| got == bytes)
 }
 
@@ -2090,31 +2633,44 @@ fn read_plain_clipboard(owner: HWND) -> Option<Option<Vec<u8>>> {
 
 // Failure-only smoke diagnostic. Never fetches text, searches other controls,
 // or counts as evidence that the original selection read was successful.
-pub(crate) fn smoke_edit_capabilities(source_id: usize, fixture_pid: u32, focused_id: usize) -> Res<i32> {
+pub(crate) fn smoke_edit_capabilities(
+    source_id: usize,
+    fixture_pid: u32,
+    focused_id: usize,
+) -> Res<i32> {
     let source = source_id as HWND;
     let focused = focused_id as HWND;
-    if source.is_null() || focused.is_null() || fixture_pid == 0
-        || pid(source) != fixture_pid || pid(focused) != fixture_pid
-        || !same_capture_focus(source, focused) || UIA_BUSY.load(Ordering::Acquire)
+    if source.is_null()
+        || focused.is_null()
+        || fixture_pid == 0
+        || pid(source) != fixture_pid
+        || pid(focused) != fixture_pid
+        || !same_capture_focus(source, focused)
+        || UIA_BUSY.load(Ordering::Acquire)
     {
         return Err("source_or_lease".into());
     }
-    let failure = |step: &'static str| move |e: windows::core::Error| {
-        format!("{step}:{:08x}", e.code().0 as u32)
+    let failure = |step: &'static str| {
+        move |e: windows::core::Error| format!("{step}:{:08x}", e.code().0 as u32)
     };
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(failure("init"))?;
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(failure("init"))?;
         let result = (|| -> Res<i32> {
             let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 .map_err(failure("automation"))?;
             let el = u.GetFocusedElement().map_err(failure("focus"))?;
             let hwnd = el.CurrentNativeWindowHandle().map_err(failure("hwnd"))?.0;
             let role = el.CurrentControlType().map_err(failure("role"))?;
-            if (!hwnd.is_null() && hwnd != source && hwnd != focused) || role != UIA_EditControlTypeId {
+            if (!hwnd.is_null() && hwnd != source && hwnd != focused)
+                || role != UIA_EditControlTypeId
+            {
                 return Err("not_fixture_edit".into());
             }
             let _ = focused_path(&u, source, &el, None).map_err(|_| "ancestry_or_password")?;
-            let pattern: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId)
+            let pattern: IUIAutomationTextPattern = el
+                .GetCurrentPatternAs(UIA_TextPatternId)
                 .map_err(failure("text_pattern"))?;
             let ranges = pattern.GetSelection().map_err(failure("get_selection"))?;
             ranges.Length().map_err(failure("range_count"))
@@ -2140,9 +2696,20 @@ pub(crate) fn smoke_stalled_fallback_capture(
     let before = read_plain_clipboard(owner)?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     let cancel = AtomicBool::new(false);
-    let result = selection_with_lease(source as usize, owner as usize, true, None, true, &STALLED_UIA, &cancel, None, &mut false);
+    let result = selection_with_lease(
+        source as usize,
+        owner as usize,
+        true,
+        None,
+        true,
+        &STALLED_UIA,
+        &cancel,
+        None,
+        &mut false,
+    );
     let seq_changed = unsafe { GetClipboardSequenceNumber() != seq_before };
-    let restored = read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
+    let restored =
+        read_plain_clipboard(owner) == Some(before) && STALLED_UIA.load(Ordering::SeqCst);
     Some((result, seq_changed, restored))
 }
 
@@ -2152,8 +2719,14 @@ mod plugin_process_tests {
     #[test]
     fn non_blank_selection_preserves_indentation_and_rejects_whitespace_only() {
         let indented = "  if ok {\r\n    run()\r\n";
-        assert_eq!(non_blank_selection(indented.into()).as_deref(), Some(indented));
-        assert_eq!(non_blank_selection("\tline\n".into()).as_deref(), Some("\tline\n"));
+        assert_eq!(
+            non_blank_selection(indented.into()).as_deref(),
+            Some(indented)
+        );
+        assert_eq!(
+            non_blank_selection("\tline\n".into()).as_deref(),
+            Some("\tline\n")
+        );
         for blank in ["", " ", "  \r\n\t ", "\u{3000}\n"] {
             assert_eq!(non_blank_selection(blank.into()), None);
         }
@@ -2221,7 +2794,10 @@ mod plugin_process_tests {
                 ] {
                     put_formats(&[(13, encode(raw))]).unwrap();
                     assert_eq!(
-                        read_and_restore_text(&[(13, encode(original))]).unwrap().0.as_deref(),
+                        read_and_restore_text(&[(13, encode(original))])
+                            .unwrap()
+                            .0
+                            .as_deref(),
                         expected
                     );
                     let saved = read_format(13, 4096, false).unwrap();
@@ -2231,7 +2807,9 @@ mod plugin_process_tests {
                 // copied prefix but still leave the old clipboard in place.
                 put_formats(&[(13, encode(&"x".repeat(core::MAX_TEXT + 1)))]).unwrap();
                 let result = read_and_restore_text(&[(13, encode(original))]);
-                let restored = read_format(13, 4096, false).unwrap().starts_with(&encode(original));
+                let restored = read_format(13, 4096, false)
+                    .unwrap()
+                    .starts_with(&encode(original));
                 EmptyClipboard();
                 assert_eq!(result, Err(INCOMPLETE_SELECTION.into()));
                 assert!(restored);
@@ -2243,13 +2821,18 @@ mod plugin_process_tests {
     #[test]
     fn interrupted_process_keeps_captured_streams_as_an_error() {
         let root = std::env::temp_dir().join(format!(
-            "QingDock process output {}", new_shortcut_history_id().unwrap()
+            "QingDock process output {}",
+            new_shortcut_history_id().unwrap()
         ));
         std::fs::create_dir(&root).unwrap();
         let script = root.join("report.cmd");
         let ready = root.join("ready");
         for (cancel, with_output) in [(true, true), (false, true), (false, false)] {
-            let output = if with_output { "echo first line\r\necho warning line 1>&2\r\n" } else { "" };
+            let output = if with_output {
+                "echo first line\r\necho warning line 1>&2\r\n"
+            } else {
+                ""
+            };
             std::fs::write(
                 &script,
                 format!("@echo off\r\n{output}type nul > ready\r\nset /p hold=\r\n"),
@@ -2275,8 +2858,13 @@ mod plugin_process_tests {
                 }
                 // Read one already-ready batch before interrupting the collector.
                 std::mem::replace(&mut polled, true)
-            }).unwrap_err();
-            let reason = if cancel { PROCESS_CANCELLED } else { PROCESS_TIMED_OUT };
+            })
+            .unwrap_err();
+            let reason = if cancel {
+                PROCESS_CANCELLED
+            } else {
+                PROCESS_TIMED_OUT
+            };
             if with_output {
                 assert!(error.starts_with(&format!("{reason}\n\n［未完成的输出］\nfirst line")));
                 assert!(error.contains("[stderr]\nwarning line"));
@@ -2292,7 +2880,8 @@ mod plugin_process_tests {
     #[test]
     fn completed_process_keeps_exit_status_and_output_limit() {
         let root = std::env::temp_dir().join(format!(
-            "QingDock process output {}", new_shortcut_history_id().unwrap()
+            "QingDock process output {}",
+            new_shortcut_history_id().unwrap()
         ));
         std::fs::create_dir(&root).unwrap();
         let script = root.join("report.cmd");
@@ -2319,21 +2908,63 @@ mod plugin_process_tests {
     fn file_shortcut_command_keeps_paths_out_of_arguments_and_text_env() {
         let program = Path::new(r"C:\QingDock-Fixture\never-spawned.exe");
         let args = vec!["固定 参数".to_owned()];
-        let paths = [r"C:\QingDock-Fixture\照片 & 草稿🦊.png", r"C:\QingDock-Fixture\second.JPG"];
+        let paths = [
+            r"C:\QingDock-Fixture\照片 & 草稿🦊.png",
+            r"C:\QingDock-Fixture\second.JPG",
+        ];
         let json = serde_json::json!({"Paths": paths}).to_string();
         fn env<'a>(command: &'a Command, name: &str) -> Option<Option<&'a OsStr>> {
-            command.get_envs().find_map(|(key, value)| (key == OsStr::new(name)).then_some(value))
+            command
+                .get_envs()
+                .find_map(|(key, value)| (key == OsStr::new(name)).then_some(value))
         }
-        let files = process_command(program, &args, ProcessInput::ShortcutFiles(&json), false, &["TEST_TOKEN".into()]).unwrap();
-        assert_eq!(files.get_args().collect::<Vec<_>>(), [OsStr::new("固定 参数")]);
-        assert_eq!(env(&files, SHORTCUT_FILES_ENV), Some(Some(OsStr::new(&json))));
+        let files = process_command(
+            program,
+            &args,
+            ProcessInput::ShortcutFiles(&json),
+            false,
+            &["TEST_TOKEN".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            files.get_args().collect::<Vec<_>>(),
+            [OsStr::new("固定 参数")]
+        );
+        assert_eq!(
+            env(&files, SHORTCUT_FILES_ENV),
+            Some(Some(OsStr::new(&json)))
+        );
         assert_eq!(env(&files, "QINGDOCK_INPUT"), Some(None));
         assert_eq!(env(&files, "TEST_TOKEN"), Some(None));
-        let text = process_command(program, &args, ProcessInput::Text(Some("exact")), false, &[]).unwrap();
+        let text = process_command(
+            program,
+            &args,
+            ProcessInput::Text(Some("exact")),
+            false,
+            &[],
+        )
+        .unwrap();
         assert_eq!(env(&text, SHORTCUT_FILES_ENV), Some(None));
-        assert_eq!(env(&text, "QINGDOCK_INPUT"), Some(Some(OsStr::new("exact"))));
-        assert!(process_command(&program.with_extension("cmd"), &args, ProcessInput::ShortcutFiles(&json), false, &[]).is_err());
-        assert!(process_command(program, &args, ProcessInput::ShortcutFiles(&json), true, &[]).is_err());
+        assert_eq!(
+            env(&text, "QINGDOCK_INPUT"),
+            Some(Some(OsStr::new("exact")))
+        );
+        assert!(process_command(
+            &program.with_extension("cmd"),
+            &args,
+            ProcessInput::ShortcutFiles(&json),
+            false,
+            &[]
+        )
+        .is_err());
+        assert!(process_command(
+            program,
+            &args,
+            ProcessInput::ShortcutFiles(&json),
+            true,
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
@@ -2433,24 +3064,35 @@ mod plugin_window_tests {
             &exe,
             &["--title".into(), "one argument with spaces".into()],
             &["systemroot".into(), "TEMP".into()],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(command.get_program(), exe.as_os_str());
         assert_eq!(command.get_current_dir(), exe.parent());
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            vec![OsStr::new("--title"), OsStr::new("one argument with spaces")]
+            vec![
+                OsStr::new("--title"),
+                OsStr::new("one argument with spaces")
+            ]
         );
-        let safe = command.get_envs().filter(|(_, v)| v.is_some()).collect::<Vec<_>>();
-        assert!(safe.iter().all(|(key, _)| GUI_OS_ENV.iter().any(|v| key.eq_ignore_ascii_case(v))));
+        let safe = command
+            .get_envs()
+            .filter(|(_, v)| v.is_some())
+            .collect::<Vec<_>>();
+        assert!(safe
+            .iter()
+            .all(|(key, _)| GUI_OS_ENV.iter().any(|v| key.eq_ignore_ascii_case(v))));
         assert!(!safe.iter().any(|(key, _)| {
-            key.eq_ignore_ascii_case("SystemRoot") || key.eq_ignore_ascii_case("TEMP")
+            key.eq_ignore_ascii_case("SystemRoot")
+                || key.eq_ignore_ascii_case("TEMP")
                 || key.eq_ignore_ascii_case("QINGDOCK_INPUT")
         }));
     }
 
     #[test]
     fn window_resolver_reuses_package_containment_and_requires_exe() {
-        let dir = std::env::temp_dir().join(format!("qingdock-window-tests-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qingdock-window-tests-{}", std::process::id()));
         let plug = dir.join("plug");
         std::fs::create_dir_all(&plug).unwrap();
         std::fs::write(dir.join("outside.exe"), []).unwrap();
@@ -2481,14 +3123,20 @@ mod selection_tests {
                 let error = empty_or_unavailable(&observation, fallback, &mut proof).unwrap_err();
                 assert!(!proof && !document_failure_allows_manual_recovery(&error));
                 let view = build_view(&PanelSnapshot {
-                    text: "", object: &crate::host_input::HostInput::None,
-                    file_kinds: &[], error: Some(&error), has_items: true,
+                    text: "",
+                    object: &crate::host_input::HostInput::None,
+                    file_kinds: &[],
+                    error: Some(&error),
+                    has_items: true,
                 });
                 assert_eq!(view.state, PanelState::Unavailable);
                 assert_eq!(view.hint_text(), "未确认选区，请在原窗口重选后再呼出");
                 assert!(!view.show_list && !view.show_pin_button && !view.show_copy_button);
             }
-            assert_eq!(empty_or_unavailable(&bind_complete_empty(true), fallback, &mut proof), Ok(None));
+            assert_eq!(
+                empty_or_unavailable(&bind_complete_empty(true), fallback, &mut proof),
+                Ok(None)
+            );
             assert!(proof);
         }
     }
@@ -2504,26 +3152,43 @@ mod selection_tests {
         ]);
         assert!(matches!(selection, Selection::Found(text) if text == "selected in the document"));
         let unavailable = scoped_text_selection([
-            (false, Selection::Empty), (false, Selection::RangeUnavailable),
+            (false, Selection::Empty),
+            (false, Selection::RangeUnavailable),
         ]);
         assert!(matches!(unavailable, Selection::RangeUnavailable));
     }
 
     #[test]
     fn does_not_probe_an_outer_document_past_the_focused_text_scope() {
-        for candidate in [Selection::Empty, Selection::Unsupported, Selection::Unknown, Selection::RangeUnavailable] {
-            let candidates = std::iter::once((true, candidate))
-                .chain(std::iter::once_with(|| panic!("read past the active text scope")));
-            assert!(!matches!(scoped_text_selection(candidates), Selection::Found(_)));
+        for candidate in [
+            Selection::Empty,
+            Selection::Unsupported,
+            Selection::Unknown,
+            Selection::RangeUnavailable,
+        ] {
+            let candidates = std::iter::once((true, candidate)).chain(std::iter::once_with(|| {
+                panic!("read past the active text scope")
+            }));
+            assert!(!matches!(
+                scoped_text_selection(candidates),
+                Selection::Found(_)
+            ));
         }
     }
 
     #[test]
     fn ia2_document_fallback_accepts_only_a_positive_exact_range() {
-        for selected in [Selection::Empty, Selection::Password, Selection::FocusUnverified,
-            Selection::Incomplete, Selection::TimedOut, Selection::Busy, Selection::Unknown, Selection::Found("old".into()),
-            Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)]
-        {
+        for selected in [
+            Selection::Empty,
+            Selection::Password,
+            Selection::FocusUnverified,
+            Selection::Incomplete,
+            Selection::TimedOut,
+            Selection::Busy,
+            Selection::Unknown,
+            Selection::Found("old".into()),
+            Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject),
+        ] {
             assert!(!ia2_has_fallback(true, true, &selected));
         }
         assert!(ia2_has_fallback(true, true, &Selection::Unsupported));
@@ -2532,28 +3197,64 @@ mod selection_tests {
         assert!(!ia2_has_fallback(true, false, &Selection::Unsupported));
 
         let marked = Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject);
-        assert_eq!(selection_unavailable(&marked, false), "接口返回对象占位符，选区未核实。");
-        assert_eq!(selection_unavailable(&marked, true), "接口返回对象占位符，选区未核实。");
-        for issue in [DocumentReadIssue::InterfaceUnavailable, DocumentReadIssue::RangeUnverified, DocumentReadIssue::EmbeddedObject] {
-            assert!(document_failure_allows_manual_recovery(selection_unavailable(&Selection::DocumentUnreadable(issue), false)));
+        assert_eq!(
+            selection_unavailable(&marked, false),
+            "接口返回对象占位符，选区未核实。"
+        );
+        assert_eq!(
+            selection_unavailable(&marked, true),
+            "接口返回对象占位符，选区未核实。"
+        );
+        for issue in [
+            DocumentReadIssue::InterfaceUnavailable,
+            DocumentReadIssue::RangeUnverified,
+            DocumentReadIssue::EmbeddedObject,
+        ] {
+            assert!(document_failure_allows_manual_recovery(
+                selection_unavailable(&Selection::DocumentUnreadable(issue), false)
+            ));
         }
-        for disallowed in [Selection::Empty, Selection::Password, Selection::Unknown, Selection::FocusUnverified,
-            Selection::Incomplete, Selection::TimedOut, Selection::Busy, Selection::RangeUnavailable,
-            Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified)]
-        {
-            assert!(!document_failure_allows_manual_recovery(selection_unavailable(&disallowed, false)));
+        for disallowed in [
+            Selection::Empty,
+            Selection::Password,
+            Selection::Unknown,
+            Selection::FocusUnverified,
+            Selection::Incomplete,
+            Selection::TimedOut,
+            Selection::Busy,
+            Selection::RangeUnavailable,
+            Selection::DocumentUnreadable(DocumentReadIssue::FocusUnverified),
+        ] {
+            assert!(!document_failure_allows_manual_recovery(
+                selection_unavailable(&disallowed, false)
+            ));
         }
         let phrase = " 甲🦊\r\n乙 ";
         let units: Vec<_> = phrase.encode_utf16().collect();
         let end = units.len() as i32 + 10;
         assert_eq!(exact_ia2_range_text(10, end, &units).as_deref(), Ok(phrase));
-        assert_eq!(exact_ia2_range_text(0, 1, &[0xfffc]), Err(DocumentReadIssue::EmbeddedObject));
-        assert_eq!(exact_ia2_range_text(0, 2, &[0xfffc]), Err(DocumentReadIssue::RangeUnverified));
-        assert_eq!(exact_ia2_range_text(0, 2, &[0xfffc, 0xd800]), Err(DocumentReadIssue::RangeUnverified));
-        for (start, end, units) in [(0, 0, &[][..]), (-1, 0, &[b'a' as u16][..]),
-            (0, 1, &[0xfffc][..]), (0, 1, &[0][..]), (0, 1, &[0xd800][..]), (0, 1, &[32][..]),
-            (0, 2, &[b'a' as u16][..]), (0, i32::MAX, &[b'a' as u16][..])]
-        {
+        assert_eq!(
+            exact_ia2_range_text(0, 1, &[0xfffc]),
+            Err(DocumentReadIssue::EmbeddedObject)
+        );
+        assert_eq!(
+            exact_ia2_range_text(0, 2, &[0xfffc]),
+            Err(DocumentReadIssue::RangeUnverified)
+        );
+        assert_eq!(
+            exact_ia2_range_text(0, 2, &[0xfffc, 0xd800]),
+            Err(DocumentReadIssue::RangeUnverified)
+        );
+        for (start, end, units) in [
+            (0, 0, &[][..]),
+            (-1, 0, &[b'a' as u16][..]),
+            (0, 1, &[0xfffc][..]),
+            (0, 1, &[0][..]),
+            (0, 1, &[0xd800][..]),
+            (0, 1, &[32][..]),
+            (0, 2, &[b'a' as u16][..]),
+            (0, i32::MAX, &[b'a' as u16][..]),
+        ] {
             assert!(exact_ia2_range_text(start, end, units).is_err());
         }
     }
@@ -2572,10 +3273,22 @@ mod selection_tests {
 
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
-            let create = |class, style, parent| CreateWindowExW(
-                0, wide(class).as_ptr(), wide("Selection fixture").as_ptr(), style,
-                0, 0, 80, 24, parent, null_mut(), null_mut(), null(),
-            );
+            let create = |class, style, parent| {
+                CreateWindowExW(
+                    0,
+                    wide(class).as_ptr(),
+                    wide("Selection fixture").as_ptr(),
+                    style,
+                    0,
+                    0,
+                    80,
+                    24,
+                    parent,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
             let source = SourceWindow(create("Static", 0, null_mut()));
             assert!(!source.0.is_null());
             let mut parent = source.0;
@@ -2586,14 +3299,31 @@ mod selection_tests {
             let edit = create("Edit", WS_CHILD | WS_VISIBLE, parent);
             assert!(!edit.is_null());
 
-            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
-            let element = automation.ElementFromHandle(windows::Win32::Foundation::HWND(edit)).unwrap();
-            let path = focused_path(&automation, source.0, &element, Some(Instant::now() + UIA_WAIT));
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let element = automation
+                .ElementFromHandle(windows::Win32::Foundation::HWND(edit))
+                .unwrap();
+            let path = focused_path(
+                &automation,
+                source.0,
+                &element,
+                Some(Instant::now() + UIA_WAIT),
+            );
             assert!(matches!(path, Ok((path, nearest)) if path.len() > 24 && nearest == edit));
-            assert!(matches!(focused_path(&automation, source.0, &element, Some(Instant::now())),
-                Err(Selection::TimedOut)));
-            assert!(matches!(focused_path(&automation, parent, &element, Some(Instant::now() + UIA_WAIT)),
-                Err(Selection::Unknown)));
+            assert!(matches!(
+                focused_path(&automation, source.0, &element, Some(Instant::now())),
+                Err(Selection::TimedOut)
+            ));
+            assert!(matches!(
+                focused_path(
+                    &automation,
+                    parent,
+                    &element,
+                    Some(Instant::now() + UIA_WAIT)
+                ),
+                Err(Selection::Unknown)
+            ));
         }
     }
 
@@ -2602,8 +3332,18 @@ mod selection_tests {
         unsafe {
             let window = |class, style| {
                 CreateWindowExW(
-                    0, wide(class).as_ptr(), wide("sample text").as_ptr(), style,
-                    0, 0, 80, 24, null_mut(), null_mut(), null_mut(), null(),
+                    0,
+                    wide(class).as_ptr(),
+                    wide("sample text").as_ptr(),
+                    style,
+                    0,
+                    0,
+                    80,
+                    24,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
                 )
             };
             let edit = window("Edit", 0);
@@ -2624,14 +3364,14 @@ mod selection_tests {
     }
 }
 
-
 #[cfg(test)]
 mod process_output_tests {
     use super::*;
 
     #[test]
     fn retains_output_without_waiting_for_inherited_writers() {
-        const NAME: &str = "native::process_output_tests::retains_output_without_waiting_for_inherited_writers";
+        const NAME: &str =
+            "native::process_output_tests::retains_output_without_waiting_for_inherited_writers";
         const ARGS: [&str; 3] = ["--exact", NAME, "--nocapture"];
         let executable = std::env::current_exe().unwrap();
         match std::env::var("QINGDOCK_INPUT").as_deref() {
@@ -2640,17 +3380,23 @@ mod process_output_tests {
                 write!(io::stderr(), "stderr-before-exit").unwrap();
                 io::stdout().flush().unwrap();
                 io::stderr().flush().unwrap();
-                Command::new(executable).args(ARGS).stdin(Stdio::null())
-                    .stdout(Stdio::inherit()).stderr(Stdio::inherit())
+                Command::new(executable)
+                    .args(ARGS)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
                     .env("QINGDOCK_INPUT", "qingdock-test-inherited-reader-child")
                     .creation_flags(CREATE_NO_WINDOW)
-                    .spawn().unwrap();
+                    .spawn()
+                    .unwrap();
             }
             Ok("qingdock-test-inherited-reader-volume") => {
                 for _ in 0..32 {
                     io::stdout().write_all(&[b'x'; 8192]).unwrap();
                 }
-                io::stderr().write_all(b"stderr-after-large-stdout").unwrap();
+                io::stderr()
+                    .write_all(b"stderr-after-large-stdout")
+                    .unwrap();
             }
             Ok("qingdock-test-inherited-reader-child") => {
                 thread::sleep(Duration::from_secs(3));
@@ -2659,16 +3405,30 @@ mod process_output_tests {
             }
             _ => {
                 let args = ARGS.map(str::to_owned);
-                let result = execute(&executable, &args,
-                    Some("qingdock-test-inherited-reader-parent"), None, &[], &AtomicBool::new(false))
-                    .unwrap();
+                let result = execute(
+                    &executable,
+                    &args,
+                    Some("qingdock-test-inherited-reader-parent"),
+                    None,
+                    &[],
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
                 assert!(result.contains("stdout-before-exit"), "{result}");
                 assert!(result.contains("stderr-before-exit"), "{result}");
                 assert!(result.contains("输出通道尚未关闭"), "{result}");
-                let volume = execute(&executable, &args,
-                    Some("qingdock-test-inherited-reader-volume"), None, &[], &AtomicBool::new(false))
-                    .unwrap();
-                assert!(volume.contains("超出显示上限") && volume.contains("stderr-after-large-stdout"));
+                let volume = execute(
+                    &executable,
+                    &args,
+                    Some("qingdock-test-inherited-reader-volume"),
+                    None,
+                    &[],
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert!(
+                    volume.contains("超出显示上限") && volume.contains("stderr-after-large-stdout")
+                );
                 assert!(!volume.contains("输出通道尚未关闭") && volume.len() < 151_000);
             }
         }

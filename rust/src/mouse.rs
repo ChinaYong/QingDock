@@ -44,7 +44,9 @@ fn post_panel_press(owner: HWND, ticket: usize, point: (i32, i32)) -> bool {
 pub(crate) fn is_panel_outside_press(owner: HWND, (x, y): (i32, i32)) -> bool {
     unsafe {
         let mut bounds = std::mem::zeroed();
-        IsWindowVisible(owner) != 0 && GetForegroundWindow() != owner && GetWindowRect(owner, &mut bounds) != 0
+        IsWindowVisible(owner) != 0
+            && GetForegroundWindow() != owner
+            && GetWindowRect(owner, &mut bounds) != 0
             && (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
     }
 }
@@ -111,7 +113,10 @@ impl HookSpec {
             "forward" => XBUTTON2 as u32,
             _ => return Err("侧键只能是 Back、Forward 或 Off。"),
         };
-        Ok(Some(Self { button, ms: ms.clamp(230, 1600) }))
+        Ok(Some(Self {
+            button,
+            ms: ms.clamp(230, 1600),
+        }))
     }
 }
 
@@ -121,7 +126,9 @@ pub fn configure(h: HWND, button: &str, ms: u32, retry: bool) -> Result<(), &'st
         return Ok(());
     };
     let live = LISTENER.with(|slot| {
-        slot.borrow().as_ref().filter(|listener| !listener.thread.is_finished())
+        slot.borrow()
+            .as_ref()
+            .filter(|listener| !listener.thread.is_finished())
             .map(|listener| (listener.owner, listener.spec))
     });
     if !retry && live == Some((h as usize, spec)) {
@@ -156,70 +163,78 @@ fn start_listener(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let (ready, startup) = mpsc::sync_channel(1);
-    let spawned = thread::Builder::new().name("qingdock-mouse".into()).spawn(move || {
-        unsafe {
-            let mut message: MSG = std::mem::zeroed();
-            // A low-level hook is delivered to the thread that installed it.
-            // Keep that thread pumping even when our launcher is busy or modal.
-            PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-            let hook = if fixture.is_none() {
-                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0)
-            } else {
-                // The native smoke fixture runs the actual hold timer and event
-                // route without installing a global hook or injecting mouse input.
-                null_mut()
-            };
-            if hook.is_null() && fixture.is_none() {
-                let _ = ready.send(None);
-                return;
-            }
-            let mut state = State {
-                owner: owner as HWND,
-                stop: stopped.clone(),
-                button,
-                ms: ms as u64,
-                start: Instant::now(),
-                hold: Hold::default(),
-                timer: 0,
-                tap_target: 0,
-                tap_hover: 0,
-                tap_point: (0, 0),
-                fixture_point: fixture.and_then(|(_, point)| point),
-                pending_until: None,
-            };
-            if let Some((target, _)) = fixture {
-                state.hold.down(0);
-                state.tap_target = target;
-                if !arm_timer(&mut state, ms) {
+    let spawned = thread::Builder::new()
+        .name("qingdock-mouse".into())
+        .spawn(move || {
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                // A low-level hook is delivered to the thread that installed it.
+                // Keep that thread pumping even when our launcher is busy or modal.
+                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+                let hook = if fixture.is_none() {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0)
+                } else {
+                    // The native smoke fixture runs the actual hold timer and event
+                    // route without installing a global hook or injecting mouse input.
+                    null_mut()
+                };
+                if hook.is_null() && fixture.is_none() {
                     let _ = ready.send(None);
                     return;
                 }
-            }
-            MOUSE.with(|slot| *slot.borrow_mut() = Some(state));
-            if ready.send(Some(GetCurrentThreadId())).is_ok() {
-                while !stopped.load(Ordering::Acquire)
-                    && GetMessageW(&mut message, null_mut(), 0, 0) > 0
-                {
-                    if message.message == WM_TIMER && message.hwnd.is_null() {
-                        on_timer(message.wParam);
-                    } else {
-                        DispatchMessageW(&message);
+                let mut state = State {
+                    owner: owner as HWND,
+                    stop: stopped.clone(),
+                    button,
+                    ms: ms as u64,
+                    start: Instant::now(),
+                    hold: Hold::default(),
+                    timer: 0,
+                    tap_target: 0,
+                    tap_hover: 0,
+                    tap_point: (0, 0),
+                    fixture_point: fixture.and_then(|(_, point)| point),
+                    pending_until: None,
+                };
+                if let Some((target, _)) = fixture {
+                    state.hold.down(0);
+                    state.tap_target = target;
+                    if !arm_timer(&mut state, ms) {
+                        let _ = ready.send(None);
+                        return;
                     }
                 }
-            }
-            MOUSE.with(|slot| {
-                if let Some(mut previous) = slot.borrow_mut().take() {
-                    stop_timer(&mut previous);
+                MOUSE.with(|slot| *slot.borrow_mut() = Some(state));
+                if ready.send(Some(GetCurrentThreadId())).is_ok() {
+                    while !stopped.load(Ordering::Acquire)
+                        && GetMessageW(&mut message, null_mut(), 0, 0) > 0
+                    {
+                        if message.message == WM_TIMER && message.hwnd.is_null() {
+                            on_timer(message.wParam);
+                        } else {
+                            DispatchMessageW(&message);
+                        }
+                    }
                 }
-            });
-            if !hook.is_null() {
-                UnhookWindowsHookEx(hook);
+                MOUSE.with(|slot| {
+                    if let Some(mut previous) = slot.borrow_mut().take() {
+                        stop_timer(&mut previous);
+                    }
+                });
+                if !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
+                }
             }
-        }
-    });
+        });
     if let Ok(thread) = spawned {
         if let Ok(Some(id)) = startup.recv_timeout(Duration::from_millis(800)) {
-            return Ok(Listener { id, owner, spec: HookSpec { button, ms }, thread, stop });
+            return Ok(Listener {
+                id,
+                owner,
+                spec: HookSpec { button, ms },
+                thread,
+                stop,
+            });
         }
     }
     stop.store(true, Ordering::Release);
@@ -232,16 +247,27 @@ pub struct SmokeHold {
 pub fn smoke_hold(owner: HWND, source: HWND) -> Result<SmokeHold, &'static str> {
     smoke_hold_at(owner, source, None)
 }
-pub fn smoke_hold_at(owner: HWND, source: HWND, point: Option<(i32, i32)>) -> Result<SmokeHold, &'static str> {
-    start_listener(owner, XBUTTON1 as u32, 230, Some((source as usize, point)))
-        .map(|listener| SmokeHold { _listener: listener })
+pub fn smoke_hold_at(
+    owner: HWND,
+    source: HWND,
+    point: Option<(i32, i32)>,
+) -> Result<SmokeHold, &'static str> {
+    start_listener(owner, XBUTTON1 as u32, 230, Some((source as usize, point))).map(|listener| {
+        SmokeHold {
+            _listener: listener,
+        }
+    })
 }
 
-fn elapsed(s: &State) -> u64 { s.start.elapsed().as_millis() as u64 }
+fn elapsed(s: &State) -> u64 {
+    s.start.elapsed().as_millis() as u64
+}
 
 fn stop_timer(s: &mut State) {
     if s.timer != 0 {
-        unsafe { KillTimer(null_mut(), std::mem::take(&mut s.timer)); }
+        unsafe {
+            KillTimer(null_mut(), std::mem::take(&mut s.timer));
+        }
     }
 }
 
@@ -252,7 +278,11 @@ fn arm_timer(s: &mut State, ms: u32) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Deferred { KeepWaiting, Capture, Cancel }
+enum Deferred {
+    KeepWaiting,
+    Capture,
+    Cancel,
+}
 
 fn deferred_release(now: u64, deadline: u64, dragging: bool, same_target: bool) -> Deferred {
     if !same_target || now >= deadline {
@@ -266,7 +296,11 @@ fn deferred_release(now: u64, deadline: u64, dragging: bool, same_target: bool) 
 
 fn primary_button_pressed() -> bool {
     unsafe {
-        let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
         GetAsyncKeyState(primary as i32) < 0
     }
 }
@@ -280,7 +314,9 @@ fn encode_point((x, y): (i32, i32)) -> LPARAM {
 }
 
 pub fn decode_capture_point(payload: LPARAM) -> Option<(i32, i32)> {
-    if usize::BITS != 64 { return None; }
+    if usize::BITS != 64 {
+        return None;
+    }
     let bits = payload as u64;
     Some((bits as u32 as i32, (bits >> 32) as u32 as i32))
 }
@@ -289,9 +325,15 @@ fn post_capture(s: &State) {
     if !s.stop.load(Ordering::Acquire) && matching_foreground(s.tap_target) {
         let anchor = s.fixture_point.unwrap_or_else(|| unsafe {
             let mut point = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut point) != 0 { (point.x, point.y) } else { s.tap_point }
+            if GetCursorPos(&mut point) != 0 {
+                (point.x, point.y)
+            } else {
+                s.tap_point
+            }
         });
-        unsafe { PostMessageW(s.owner, CAPTURE, s.tap_target, encode_point(anchor)); }
+        unsafe {
+            PostMessageW(s.owner, CAPTURE, s.tap_target, encode_point(anchor));
+        }
     }
 }
 fn on_timer(timer: usize) {
@@ -374,16 +416,18 @@ pub fn replay(button: u32, target: usize) {
     }
 }
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && l != 0
-        && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-    {
+    if code >= 0 && l != 0 && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
         let ticket = PANEL_WATCH.load(Ordering::Acquire);
         if ticket != 0 {
             // The original app must get the first click. Observe no movement
             // or key input here, and leave the press itself untouched.
             let point = (*(l as *const MSLLHOOKSTRUCT)).pt;
             MOUSE.with(|slot| {
-                if let Some(s) = slot.borrow().as_ref().filter(|s| !s.stop.load(Ordering::Acquire)) {
+                if let Some(s) = slot
+                    .borrow()
+                    .as_ref()
+                    .filter(|s| !s.stop.load(Ordering::Acquire))
+                {
                     post_panel_press(s.owner, ticket, (point.x, point.y));
                 }
             });
@@ -429,7 +473,12 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                                 && matching_foreground(s.tap_target)
                                 && WindowFromPoint(e.pt) as usize == s.tap_hover
                             {
-                                PostMessageW(s.owner, RESTORE, s.button as usize, s.tap_hover as isize);
+                                PostMessageW(
+                                    s.owner,
+                                    RESTORE,
+                                    s.button as usize,
+                                    s.tap_hover as isize,
+                                );
                             }
                             true
                         }
@@ -451,7 +500,9 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 }
             });
-            if eaten { return 1; }
+            if eaten {
+                return 1;
+            }
         }
     }
     CallNextHookEx(null_mut(), code, w, l)
@@ -464,15 +515,24 @@ mod tests {
     #[test]
     fn capture_message_preserves_signed_virtual_desktop_coordinates() {
         for point in [(0, 0), (-1920, -40), (40000, -45000)] {
-            assert_eq!(decode_capture_point(encode_point(point)), (usize::BITS == 64).then_some(point));
+            assert_eq!(
+                decode_capture_point(encode_point(point)),
+                (usize::BITS == 64).then_some(point)
+            );
         }
     }
 
     #[test]
     fn equivalent_side_key_settings_share_the_same_listener_spec() {
         assert_eq!(HookSpec::parse("BACK", 10), HookSpec::parse("back", 230));
-        assert_eq!(HookSpec::parse("Forward", 9999), HookSpec::parse("forward", 1600));
-        assert_ne!(HookSpec::parse("Back", 420), HookSpec::parse("Forward", 420));
+        assert_eq!(
+            HookSpec::parse("Forward", 9999),
+            HookSpec::parse("forward", 1600)
+        );
+        assert_ne!(
+            HookSpec::parse("Back", 420),
+            HookSpec::parse("Forward", 420)
+        );
         assert_ne!(HookSpec::parse("Back", 420), HookSpec::parse("Back", 421));
         assert_eq!(HookSpec::parse("Off", 420), Ok(None));
         assert!(HookSpec::parse("bad", 420).is_err());

@@ -50,9 +50,19 @@ pub(crate) fn classify_label(label: &str) -> (UiIcon, IconTone, &'static str) {
     let lower = label.to_lowercase();
     if lower.contains("翻译") || lower.contains("译文") || lower.contains("translate") {
         (UiIcon::Languages, IconTone::Green, "内置翻译")
-    } else if lower.contains("ai") || lower.contains("提问") || lower.contains("润色") || lower.contains("释义") || lower.contains("预设") {
+    } else if lower.contains("ai")
+        || lower.contains("提问")
+        || lower.contains("润色")
+        || lower.contains("释义")
+        || lower.contains("预设")
+    {
         (UiIcon::Sparkles, IconTone::Violet, "AI Anywhere")
-    } else if lower.contains("指令") || lower.contains("脚本") || lower.contains("json") || lower.contains("回显") || lower.contains("整理") {
+    } else if lower.contains("指令")
+        || lower.contains("脚本")
+        || lower.contains("json")
+        || lower.contains("回显")
+        || lower.contains("整理")
+    {
         (UiIcon::Terminal, IconTone::Blue, "快捷指令")
     } else if lower.contains("网址") || lower.contains("链接") || lower.contains("url") {
         (UiIcon::Link, IconTone::Blue, "网址拆解")
@@ -60,7 +70,12 @@ pub(crate) fn classify_label(label: &str) -> (UiIcon, IconTone, &'static str) {
         (UiIcon::Activity, IconTone::Green, "系统工具")
     } else if lower.contains("设置") || lower.contains("外观") || lower.contains("快捷键") {
         (UiIcon::Settings, IconTone::Blue, "轻坞设置")
-    } else if lower.contains("图片") || lower.contains("截图") || lower.contains("压缩") || lower.contains("png") || lower.contains("jpeg") {
+    } else if lower.contains("图片")
+        || lower.contains("截图")
+        || lower.contains("压缩")
+        || lower.contains("png")
+        || lower.contains("jpeg")
+    {
         (UiIcon::Image, IconTone::Orange, "图像处理")
     } else if lower.contains("复制") {
         (UiIcon::Copy, IconTone::Blue, "快捷操作")
@@ -169,7 +184,9 @@ pub(crate) fn set_home_empty_rect(owner: HWND, rect: Option<RECT>) {
 pub(crate) fn item_visual(owner: HWND, row: usize) -> Option<ActionVisual> {
     HOME_STATE.with(|slot| {
         let s = slot.borrow();
-        (s.owner == owner as usize).then(|| s.items.get(row).cloned()).flatten()
+        (s.owner == owner as usize)
+            .then(|| s.items.get(row).cloned())
+            .flatten()
     })
 }
 
@@ -186,7 +203,9 @@ pub(crate) unsafe fn paint_home_background(
         let s = slot.borrow();
         (s.owner == hwnd as usize).then(|| s.clone())
     });
-    let Some(state) = state else { return false; };
+    let Some(state) = state else {
+        return false;
+    };
 
     ui_d2d::paint_buffered(dc, client, dpi, |c| {
         c.clear(tokens.bg);
@@ -247,7 +266,11 @@ pub(crate) unsafe fn paint_grouped_tile(
         if selected {
             c.draw_soft_shadow(card, radius, tokens);
             c.fill_rounded_rect(card, radius, tokens.paper);
-            let stroke = if focused { tokens.cta.with_alpha(0.65) } else { tokens.line };
+            let stroke = if focused {
+                tokens.cta.with_alpha(0.65)
+            } else {
+                tokens.line
+            };
             c.stroke_rounded_rect(card, radius, 1.0, stroke);
         } else if hot {
             c.fill_rounded_rect(card, radius, tokens.hover);
@@ -255,7 +278,12 @@ pub(crate) unsafe fn paint_grouped_tile(
 
         if selected && card.w >= 54.0 {
             let enter_r = RectF::new(card.right() - 20.0, card.y + 6.0, 13.0, 13.0);
-            draw_icon(c, UiIcon::CornerDownLeft, enter_r, tokens.blue.with_alpha(0.75));
+            draw_icon(
+                c,
+                UiIcon::CornerDownLeft,
+                enter_r,
+                tokens.blue.with_alpha(0.75),
+            );
         }
 
         let icon_s = if visual.bitmap_id != 0 { 36.0 } else { 38.0 };
@@ -269,10 +297,23 @@ pub(crate) unsafe fn paint_grouped_tile(
             });
         }
 
-        let label = if visual.short_title.is_empty() { &visual.title } else { &visual.short_title };
-        let text_r = RectF::new(card.x + 5.0, icon_r.bottom() + 5.0, (card.w - 10.0).max(1.0), (card.bottom() - icon_r.bottom() - 7.0).max(16.0));
+        let label = if visual.short_title.is_empty() {
+            &visual.title
+        } else {
+            &visual.short_title
+        };
+        let text_r = RectF::new(
+            card.x + 5.0,
+            icon_r.bottom() + 5.0,
+            (card.w - 10.0).max(1.0),
+            (card.bottom() - icon_r.bottom() - 7.0).max(16.0),
+        );
         let fg = if selected { tokens.blue } else { tokens.ink };
-        let weight = if selected { TextWeight::SemiBold } else { TextWeight::Medium };
+        let weight = if selected {
+            TextWeight::SemiBold
+        } else {
+            TextWeight::Medium
+        };
         c.draw_text_marked(
             label,
             text_r,
@@ -321,7 +362,12 @@ pub(crate) unsafe fn paint_list_row(
         }
 
         let icon_s = (card.h - 10.0).clamp(22.0, 32.0);
-        let icon_r = RectF::new(card.x + 12.0, card.y + (card.h - icon_s) * 0.5, icon_s, icon_s);
+        let icon_r = RectF::new(
+            card.x + 12.0,
+            card.y + (card.h - icon_s) * 0.5,
+            icon_s,
+            icon_s,
+        );
         let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
         if !drew_bmp {
             c.draw_icon_box(icon_r, 8.0, visual.tone, tokens, |c, gr, fg| {
@@ -333,7 +379,12 @@ pub(crate) unsafe fn paint_list_row(
         if selected && card.w >= 210.0 {
             let kbd_w = 42.0;
             let kbd_h = 22.0;
-            let kbd = RectF::new(right_edge - kbd_w, card.y + (card.h - kbd_h) * 0.5, kbd_w, kbd_h);
+            let kbd = RectF::new(
+                right_edge - kbd_w,
+                card.y + (card.h - kbd_h) * 0.5,
+                kbd_w,
+                kbd_h,
+            );
             c.draw_kbd_chip(kbd, "Enter", tokens);
             right_edge = kbd.x - 10.0;
         }
@@ -358,7 +409,11 @@ pub(crate) unsafe fn paint_list_row(
         let title_x = icon_r.right() + 11.0;
         let title_r = RectF::new(title_x, card.y, (right_edge - title_x).max(16.0), card.h);
         let fg = if selected { tokens.blue } else { tokens.ink };
-        let weight = if selected { TextWeight::SemiBold } else { TextWeight::Medium };
+        let weight = if selected {
+            TextWeight::SemiBold
+        } else {
+            TextWeight::Medium
+        };
         c.draw_text_marked(
             &visual.title,
             title_r,
@@ -394,7 +449,11 @@ pub(crate) unsafe fn paint_icon_button(
         let box_r = RectF::new(1.0, 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0));
         let radius = if card_style { 10.0 } else { 7.0 };
         if card_style {
-            let fill = if pressed { tokens.selection } else { tokens.card };
+            let fill = if pressed {
+                tokens.selection
+            } else {
+                tokens.card
+            };
             c.fill_rounded_rect(box_r, radius, fill);
             let border = if focused { tokens.cta } else { tokens.edge };
             c.stroke_rounded_rect(box_r, radius, 1.0, border);
@@ -445,18 +504,32 @@ pub(crate) unsafe fn paint_fluent_button(
         let (fill, border, fg) = if flat_link {
             (
                 if pressed { tokens.soft } else { outer_bg },
-                if focused { tokens.cta } else { Rgba::rgba(0, 0, 0, 0) },
+                if focused {
+                    tokens.cta
+                } else {
+                    Rgba::rgba(0, 0, 0, 0)
+                },
                 if disabled { tokens.note } else { tokens.blue },
             )
         } else if primary {
             (
                 if pressed { tokens.blue } else { tokens.cta },
-                if focused { tokens.ink.with_alpha(0.4) } else { Rgba::rgba(0, 0, 0, 0) },
+                if focused {
+                    tokens.ink.with_alpha(0.4)
+                } else {
+                    Rgba::rgba(0, 0, 0, 0)
+                },
                 tokens.on_cta,
             )
         } else {
             (
-                if pressed { tokens.selection } else if on_paper { tokens.surface } else { tokens.paper },
+                if pressed {
+                    tokens.selection
+                } else if on_paper {
+                    tokens.surface
+                } else {
+                    tokens.paper
+                },
                 if focused { tokens.cta } else { tokens.line },
                 if disabled { tokens.note } else { tokens.ink },
             )
@@ -470,7 +543,11 @@ pub(crate) unsafe fn paint_fluent_button(
             label,
             text_r,
             12.5,
-            if primary || flat_link { TextWeight::Medium } else { TextWeight::Normal },
+            if primary || flat_link {
+                TextWeight::Medium
+            } else {
+                TextWeight::Normal
+            },
             TextAlign::Center,
             false,
             true,
@@ -485,11 +562,29 @@ mod tests {
 
     #[test]
     fn semantic_classifier_assigns_distinct_v08_icons_and_tones() {
-        assert_eq!(classify_label("润色文字"), (UiIcon::Sparkles, IconTone::Violet, "AI Anywhere"));
-        assert_eq!(classify_label("翻译"), (UiIcon::Languages, IconTone::Green, "内置翻译"));
-        assert_eq!(classify_label("格式化 JSON"), (UiIcon::Terminal, IconTone::Blue, "快捷指令"));
-        assert_eq!(classify_label("系统资源速览"), (UiIcon::Activity, IconTone::Green, "系统工具"));
-        assert_eq!(classify_label("拆解网址"), (UiIcon::Link, IconTone::Blue, "网址拆解"));
-        assert_eq!(classify_label("轻坞设置"), (UiIcon::Settings, IconTone::Blue, "轻坞设置"));
+        assert_eq!(
+            classify_label("润色文字"),
+            (UiIcon::Sparkles, IconTone::Violet, "AI Anywhere")
+        );
+        assert_eq!(
+            classify_label("翻译"),
+            (UiIcon::Languages, IconTone::Green, "内置翻译")
+        );
+        assert_eq!(
+            classify_label("格式化 JSON"),
+            (UiIcon::Terminal, IconTone::Blue, "快捷指令")
+        );
+        assert_eq!(
+            classify_label("系统资源速览"),
+            (UiIcon::Activity, IconTone::Green, "系统工具")
+        );
+        assert_eq!(
+            classify_label("拆解网址"),
+            (UiIcon::Link, IconTone::Blue, "网址拆解")
+        );
+        assert_eq!(
+            classify_label("轻坞设置"),
+            (UiIcon::Settings, IconTone::Blue, "轻坞设置")
+        );
     }
 }

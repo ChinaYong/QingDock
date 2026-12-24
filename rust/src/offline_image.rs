@@ -22,14 +22,22 @@ impl ImageSummary {
     pub(crate) fn report(&self) -> String {
         let method = if (self.count as u64) == u64::from(self.width) * u64::from(self.height) {
             "统计"
-        } else { "抽样" };
-        let color = self.average_rgb.map_or_else(|| "所取像素均透明，未得到可见颜色".into(),
-            |[r, g, b]| format!("可见平均色 #{r:02X}{g:02X}{b:02X}（按不透明度加权）"));
+        } else {
+            "抽样"
+        };
+        let color = self.average_rgb.map_or_else(
+            || "所取像素均透明，未得到可见颜色".into(),
+            |[r, g, b]| format!("可见平均色 #{r:02X}{g:02X}{b:02X}（按不透明度加权）"),
+        );
         let transparency = if self.average_rgb.is_some() && self.non_opaque != 0 {
             " · 含透明像素"
-        } else { "" };
-        format!("图片 {}×{} · {method} {} 个像素 · {color}{transparency} · 仅本地",
-            self.width, self.height, self.count)
+        } else {
+            ""
+        };
+        format!(
+            "图片 {}×{} · {method} {} 个像素 · {color}{transparency} · 仅本地",
+            self.width, self.height, self.count
+        )
     }
 }
 
@@ -45,13 +53,23 @@ fn summarize(width: u32, height: u32, samples: &[[u8; 4]]) -> ImageSummary {
     let mut weight = 0u64;
     let mut sum_rgb = [0u64; 3];
     for &[b, g, r, a] in samples {
-        if a != 255 { non_opaque += 1; }
+        if a != 255 {
+            non_opaque += 1;
+        }
         let w = u64::from(a);
         weight += w;
-        for (sum, channel) in sum_rgb.iter_mut().zip([r, g, b]) { *sum += u64::from(channel) * w; }
+        for (sum, channel) in sum_rgb.iter_mut().zip([r, g, b]) {
+            *sum += u64::from(channel) * w;
+        }
     }
     let average_rgb = (weight != 0).then(|| sum_rgb.map(|sum| ((sum + weight / 2) / weight) as u8));
-    ImageSummary { width, height, count: samples.len(), non_opaque, average_rgb }
+    ImageSummary {
+        width,
+        height,
+        count: samples.len(),
+        non_opaque,
+        average_rgb,
+    }
 }
 
 #[cfg(test)]
@@ -63,7 +81,11 @@ mod tests {
         let result = summarize(1920, 1080, &[[9, 8, 7, 200], [255, 0, 255, 0]]);
         assert_eq!(result.average_rgb, Some([7, 8, 9]));
         let report = result.report();
-        assert!(report.contains("抽样 2 个像素") && report.contains("#070809") && report.contains("仅本地"));
+        assert!(
+            report.contains("抽样 2 个像素")
+                && report.contains("#070809")
+                && report.contains("仅本地")
+        );
         let clear = summarize(1, 1, &[[0, 0, 255, 0]]);
         assert_eq!(clear.average_rgb, None);
         assert!(clear.report().contains("未得到可见颜色"));
@@ -73,7 +95,15 @@ mod tests {
     fn real_images_with_the_same_dimensions_produce_distinct_reports() {
         let png = anywhere_wic::normalize_png(anywhere_wic::PNG_FIXTURE.to_vec()).unwrap();
         let summary = analyze(&png).unwrap();
-        assert_eq!((summary.width, summary.height, summary.count, summary.non_opaque), (2, 1, 2, 1));
+        assert_eq!(
+            (
+                summary.width,
+                summary.height,
+                summary.count,
+                summary.non_opaque
+            ),
+            (2, 1, 2, 1)
+        );
         assert_eq!(summary.average_rgb, Some([192, 141, 158]));
         assert!(summary.report().contains("统计 2 个像素"));
         // Same dimensions and final format as the reference, different BGRA.

@@ -52,9 +52,14 @@ impl Fixture {
     /// Poll while dispatching UI messages: EmptyClipboard can notify the
     /// previous owner synchronously, and that owner may be the launcher.
     pub fn ready(&mut self) -> Result<bool, &'static str> {
-        if self.owner.is_some() { return Ok(true); }
+        if self.owner.is_some() {
+            return Ok(true);
+        }
         match self.startup.try_recv() {
-            Ok(Ok(owner)) => { self.owner = Some(owner); Ok(true) }
+            Ok(Ok(owner)) => {
+                self.owner = Some(owner);
+                Ok(true)
+            }
             Ok(Err(error)) => Err(error),
             Err(TryRecvError::Empty) => Ok(false),
             Err(TryRecvError::Disconnected) => Err("delayed clipboard owner thread exited"),
@@ -62,7 +67,8 @@ impl Fixture {
     }
 
     pub fn owns_clipboard(&self) -> bool {
-        self.owner.is_some_and(|owner| unsafe { GetClipboardOwner() == owner as HWND })
+        self.owner
+            .is_some_and(|owner| unsafe { GetClipboardOwner() == owner as HWND })
     }
 
     /// True once Windows actually asked this owner to render the fixture format.
@@ -82,7 +88,9 @@ impl Fixture {
     /// Only use after the responsiveness test; this bounded wait can block.
     pub fn finish(mut self) -> bool {
         self.close();
-        self.done.recv_timeout(Duration::from_millis(600)).unwrap_or(false)
+        self.done
+            .recv_timeout(Duration::from_millis(600))
+            .unwrap_or(false)
     }
 
     fn close(&mut self) {
@@ -90,7 +98,9 @@ impl Fixture {
         self.release();
         let _ = self.ready();
         if let Some(owner) = self.owner.take() {
-            unsafe { PostMessageW(owner as HWND, WM_CLOSE, 0, 0); }
+            unsafe {
+                PostMessageW(owner as HWND, WM_CLOSE, 0, 0);
+            }
         }
     }
 }
@@ -106,7 +116,13 @@ pub fn start(text: &str) -> Result<Option<Fixture>, &'static str> {
     if text.is_empty() || text.len() > 8192 || text.contains('\0') {
         return Err("invalid synthetic clipboard fixture text");
     }
-    start_data(CF_UNICODETEXT, native::wide(text).into_iter().flat_map(u16::to_le_bytes).collect())
+    start_data(
+        CF_UNICODETEXT,
+        native::wide(text)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    )
 }
 
 pub fn start_data(format: u32, data: Vec<u8>) -> Result<Option<Fixture>, &'static str> {
@@ -147,7 +163,12 @@ pub fn start_data(format: u32, data: Vec<u8>) -> Result<Option<Fixture>, &'stati
     }))
 }
 
-fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>, done: mpsc::SyncSender<bool>, stop: Arc<AtomicBool>) {
+fn run(
+    renderer: Renderer,
+    ready: mpsc::SyncSender<Result<usize, &'static str>>,
+    done: mpsc::SyncSender<bool>,
+    stop: Arc<AtomicBool>,
+) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = native::wide("QingDockCiDelayedClipboardOwner");
@@ -164,8 +185,18 @@ fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>,
         let format = renderer.format;
         RENDERER.with(|state| *state.borrow_mut() = Some(renderer));
         let owner = CreateWindowExW(
-            0, class.as_ptr(), null(), 0, 0, 0, 0, 0,
-            null_mut(), null_mut(), instance, null(),
+            0,
+            class.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
         );
         if owner.is_null() {
             let _ = ready.send(Err("could not create delayed clipboard owner window"));
@@ -184,7 +215,9 @@ fn run(renderer: Renderer, ready: mpsc::SyncSender<Result<usize, &'static str>>,
         }
         let clean = clear_only_if_owned(owner);
         if clean {
-            RENDERER.with(|state| { state.borrow_mut().take(); });
+            RENDERER.with(|state| {
+                state.borrow_mut().take();
+            });
         }
         DestroyWindow(owner);
         UnregisterClassW(class.as_ptr(), instance);
@@ -209,7 +242,9 @@ unsafe fn install_delayed(owner: HWND, format: u32) -> bool {
             CloseClipboard();
             return installed;
         }
-        if Instant::now() >= until { return false; }
+        if Instant::now() >= until {
+            return false;
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -217,20 +252,26 @@ unsafe fn install_delayed(owner: HWND, format: u32) -> bool {
 unsafe fn clear_only_if_owned(owner: HWND) -> bool {
     let until = Instant::now() + Duration::from_millis(400);
     loop {
-        if GetClipboardOwner() != owner { return true; }
+        if GetClipboardOwner() != owner {
+            return true;
+        }
         if OpenClipboard(owner) != 0 {
             let clean = GetClipboardOwner() != owner || EmptyClipboard() != 0;
             CloseClipboard();
             return clean;
         }
-        if Instant::now() >= until { return false; }
+        if Instant::now() >= until {
+            return false;
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
 unsafe fn publish(format: u32, bytes: &[u8]) -> bool {
     let data = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-    if data.is_null() { return false; }
+    if data.is_null() {
+        return false;
+    }
     let target = GlobalLock(data);
     if target.is_null() {
         GlobalFree(data);
@@ -248,11 +289,17 @@ unsafe fn publish(format: u32, bytes: &[u8]) -> bool {
 
 fn render(wait: bool) {
     // Take the state out before Win32 calls that can invoke another WndProc.
-    let Some(mut state) = RENDERER.with(|cell| cell.borrow_mut().take()) else { return; };
+    let Some(mut state) = RENDERER.with(|cell| cell.borrow_mut().take()) else {
+        return;
+    };
     if !state.rendered {
         if wait {
-            if let Some(asked) = state.asked.take() { let _ = asked.send(()); }
-            if let Some(release) = state.release.take() { let _ = release.recv_timeout(RENDER_LIMIT); }
+            if let Some(asked) = state.asked.take() {
+                let _ = asked.send(());
+            }
+            if let Some(release) = state.release.take() {
+                let _ = release.recv_timeout(RENDER_LIMIT);
+            }
         }
         state.rendered = unsafe { publish(state.format, &state.data) };
     }
@@ -263,7 +310,12 @@ unsafe extern "system" fn wnd(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     match msg {
         WM_RENDERFORMAT => {
             // The requesting process already has the clipboard open.
-            if RENDERER.with(|state| state.borrow().as_ref().is_some_and(|data| w == data.format as usize)) {
+            if RENDERER.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|data| w == data.format as usize)
+            }) {
                 render(true);
             }
             0
@@ -271,7 +323,9 @@ unsafe extern "system" fn wnd(owner: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_RENDERALLFORMATS => {
             // This is a different protocol: open it and recheck ownership.
             if OpenClipboard(owner) != 0 {
-                if GetClipboardOwner() == owner { render(false); }
+                if GetClipboardOwner() == owner {
+                    render(false);
+                }
                 CloseClipboard();
             }
             0

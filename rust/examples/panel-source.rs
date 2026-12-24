@@ -1,7 +1,10 @@
 // A separate native source window for the hosted outside-click smoke test.
 #[cfg(windows)]
 fn main() {
-    use std::{cell::Cell, ptr::{null, null_mut}};
+    use std::{
+        cell::Cell,
+        ptr::{null, null_mut},
+    };
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
@@ -38,7 +41,8 @@ fn main() {
                 let edit = GetDlgItem(h, EDIT);
                 SetFocus(edit);
                 SendMessageW(edit, EM_SETSEL, 0, if l == 0 { 0 } else { -1 });
-                FOCUS_GRANTED.set(GetForegroundWindow() == h && AllowSetForegroundWindow(w as u32) != 0);
+                FOCUS_GRANTED
+                    .set(GetForegroundWindow() == h && AllowSetForegroundWindow(w as u32) != 0);
                 return 0;
             }
             n if n == WM_APP + 2 => {
@@ -49,7 +53,11 @@ fn main() {
                 if !FOCUS_GRANTED.get() || GetForegroundWindow() != h || GetFocus() != edit {
                     return 0;
                 }
-                return if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 { 1 } else { 2 };
+                return if SendMessageW(edit, EM_GETSEL, 0, 0) == 0 {
+                    1
+                } else {
+                    2
+                };
             }
             WM_TIMER => {
                 DestroyWindow(h);
@@ -70,7 +78,9 @@ fn main() {
     {
         return;
     }
-    let Some(title) = std::env::args().nth(1) else { return; };
+    let Some(title) = std::env::args().nth(1) else {
+        return;
+    };
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = wide("QingDockOutsideClickFixture");
@@ -78,18 +88,54 @@ fn main() {
         wc.hInstance = instance;
         wc.lpfnWndProc = Some(window);
         wc.lpszClassName = class.as_ptr();
-        if RegisterClassW(&wc) == 0 { return; }
-        let h = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), wide(&title).as_ptr(),
-            WS_OVERLAPPEDWINDOW, 40, 40, 315, 170,
-            null_mut(), null_mut(), instance, null());
-        if h.is_null() { return; }
-        let edit = CreateWindowExW(WS_EX_CLIENTEDGE, wide("Edit").as_ptr(),
+        if RegisterClassW(&wc) == 0 {
+            return;
+        }
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            wide(&title).as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            40,
+            40,
+            315,
+            170,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if h.is_null() {
+            return;
+        }
+        let edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("Edit").as_ptr(),
             wide("QingDock fixture selection 42").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            12, 12, 245, 26, h, EDIT as usize as HMENU, instance, null());
-        let button = CreateWindowExW(0, wide("Button").as_ptr(), wide("Count clicks").as_ptr(),
+            12,
+            12,
+            245,
+            26,
+            h,
+            EDIT as usize as HMENU,
+            instance,
+            null(),
+        );
+        let button = CreateWindowExW(
+            0,
+            wide("Button").as_ptr(),
+            wide("Count clicks").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            12, 52, 126, 36, h, BUTTON as usize as HMENU, instance, null());
+            12,
+            52,
+            126,
+            36,
+            h,
+            BUTTON as usize as HMENU,
+            instance,
+            null(),
+        );
         if edit.is_null() || button.is_null() || SetTimer(h, 1, 15_000, None) == 0 {
             DestroyWindow(h);
             return;

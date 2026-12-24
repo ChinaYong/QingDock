@@ -26,19 +26,28 @@ impl Hotkeys {
         if a == b {
             return Err("启动器和超级面板不能使用同一快捷键。".into());
         }
-        if s.action_hotkeys.values().filter_map(|raw| hotkey(raw)).any(|combo| combo == a || combo == b) {
+        if s.action_hotkeys
+            .values()
+            .filter_map(|raw| hotkey(raw))
+            .any(|combo| combo == a || combo == b)
+        {
             return Err("启动器或超级面板快捷键与动作全局快捷键冲突，请更换。".into());
         }
         Ok([a, b])
     }
 
-    pub(crate) fn validate_action_hotkey(s: &Settings, action_id: &str, raw: &str) -> Res<Option<(String, Combo)>> {
+    pub(crate) fn validate_action_hotkey(
+        s: &Settings,
+        action_id: &str,
+        raw: &str,
+    ) -> Res<Option<(String, Combo)>> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let combo = hotkey(trimmed)
-            .ok_or("全局快捷键格式无效，请使用 Ctrl/Alt/Shift/Win 加字母、数字、F1–F24 或 Space。")?;
+        let combo = hotkey(trimmed).ok_or(
+            "全局快捷键格式无效，请使用 Ctrl/Alt/Shift/Win 加字母、数字、F1–F24 或 Space。",
+        )?;
         let canonical = crate::core::canonical_hotkey(trimmed).ok_or("全局快捷键格式无效。")?;
         if hotkey(&s.launcher_hotkey) == Some(combo) {
             return Err("该快捷键与启动器主快捷键冲突。".into());
@@ -46,7 +55,9 @@ impl Hotkeys {
         if hotkey(&s.selection_hotkey) == Some(combo) {
             return Err("该快捷键与超级面板快捷键冲突。".into());
         }
-        if let Some((other, _)) = s.action_hotkeys.iter()
+        if let Some((other, _)) = s
+            .action_hotkeys
+            .iter()
             .find(|(id, text)| id.as_str() != action_id && hotkey(text) == Some(combo))
         {
             return Err(format!("该快捷键已被其他动作（{other}）占用。"));
@@ -54,14 +65,23 @@ impl Hotkeys {
         Ok(Some((canonical, combo)))
     }
 
-    pub(crate) fn desired_actions(s: &Settings, mut eligible: impl FnMut(&str) -> bool) -> Vec<(String, Combo)> {
+    pub(crate) fn desired_actions(
+        s: &Settings,
+        mut eligible: impl FnMut(&str) -> bool,
+    ) -> Vec<(String, Combo)> {
         let host = [hotkey(&s.launcher_hotkey), hotkey(&s.selection_hotkey)];
         let mut seen = Vec::new();
         let mut out = Vec::new();
         for (id, raw) in &s.action_hotkeys {
-            if !eligible(id) { continue; }
-            let Some(combo) = hotkey(raw) else { continue; };
-            if host.contains(&Some(combo)) || seen.contains(&combo) { continue; }
+            if !eligible(id) {
+                continue;
+            }
+            let Some(combo) = hotkey(raw) else {
+                continue;
+            };
+            if host.contains(&Some(combo)) || seen.contains(&combo) {
+                continue;
+            }
             seen.push(combo);
             out.push((id.clone(), combo));
         }
@@ -163,8 +183,14 @@ impl Hotkeys {
         let mut kept = Vec::new();
         let mut to_release = Vec::new();
         for (id, binding) in old {
-            if desired.iter().any(|(want_id, want_combo)| *want_id == id && *want_combo == binding.combo)
-                && !self.held.iter().flatten().any(|host| host.combo == binding.combo)
+            if desired
+                .iter()
+                .any(|(want_id, want_combo)| *want_id == id && *want_combo == binding.combo)
+                && !self
+                    .held
+                    .iter()
+                    .flatten()
+                    .any(|host| host.combo == binding.combo)
             {
                 kept.push((id, binding));
             } else {
@@ -175,9 +201,14 @@ impl Hotkeys {
         self.actions = kept;
         let mut failed = Vec::new();
         for (id, combo) in desired {
-            if self.actions.iter().any(|(existing, _)| existing == id) { continue; }
+            if self.actions.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
             if self.held.iter().flatten().any(|host| host.combo == *combo)
-                || self.actions.iter().any(|(_, binding)| binding.combo == *combo)
+                || self
+                    .actions
+                    .iter()
+                    .any(|(_, binding)| binding.combo == *combo)
             {
                 failed.push(id.clone());
                 continue;
@@ -215,11 +246,15 @@ impl Hotkeys {
                     }
                 }
                 if self.held.iter().flatten().any(|b| b.combo == target)
-                    || self.actions.iter().any(|(id, b)| id != action_id && b.combo == target)
+                    || self
+                        .actions
+                        .iter()
+                        .any(|(id, b)| id != action_id && b.combo == target)
                 {
                     return Err("该全局快捷键已被其他快捷键占用；原快捷键未更改。".into());
                 }
-                let registered = self.register(h, target)
+                let registered = self
+                    .register(h, target)
                     .ok_or("该全局快捷键被其他程序占用或被系统保留；原快捷键未更改。")?;
                 if let Err(error) = persist() {
                     Self::release(h, std::iter::once(registered));
@@ -236,8 +271,14 @@ impl Hotkeys {
     }
 
     pub(crate) fn holds(&self, mods: u32, key: u32) -> bool {
-        self.held.iter().flatten().any(|b| (b.combo.0 & 15, b.combo.1) == (mods, key))
-            || self.actions.iter().any(|(_, b)| (b.combo.0 & 15, b.combo.1) == (mods, key))
+        self.held
+            .iter()
+            .flatten()
+            .any(|b| (b.combo.0 & 15, b.combo.1) == (mods, key))
+            || self
+                .actions
+                .iter()
+                .any(|(_, b)| (b.combo.0 & 15, b.combo.1) == (mods, key))
     }
 
     pub fn action(&self, id: usize, packed: isize) -> Option<usize> {
@@ -251,7 +292,10 @@ impl Hotkeys {
     }
     pub(crate) fn fixture_message(&self, slot: usize) -> Option<(usize, isize)> {
         let binding = self.held.get(slot).copied().flatten()?;
-        Some((binding.id as usize, ((binding.combo.1 << 16) | (binding.combo.0 & 0xf)) as isize))
+        Some((
+            binding.id as usize,
+            ((binding.combo.1 << 16) | (binding.combo.0 & 0xf)) as isize,
+        ))
     }
 
     pub(crate) fn action_id(&self, id: usize, packed: isize) -> Option<&str> {
@@ -270,7 +314,10 @@ impl Hotkeys {
     #[cfg(test)]
     pub(crate) fn fixture_action_message(&self, action_id: &str) -> Option<(usize, isize)> {
         let (_, binding) = self.actions.iter().find(|(id, _)| id == action_id)?;
-        Some((binding.id as usize, ((binding.combo.1 << 16) | (binding.combo.0 & 0xf)) as isize))
+        Some((
+            binding.id as usize,
+            ((binding.combo.1 << 16) | (binding.combo.0 & 0xf)) as isize,
+        ))
     }
 
     pub fn clear(&mut self, h: HWND) {
@@ -343,7 +390,10 @@ mod tests {
             Some(1)
         );
         keys.clear(left);
-        assert!(!keys.initial(left, [a, d]), "startup collision must be reported");
+        assert!(
+            !keys.initial(left, [a, d]),
+            "startup collision must be reported"
+        );
         assert_eq!(keys.missing([a, d]), [false, true]);
         assert_eq!(keys.missing([d, a]), [true, true]);
         unsafe { UnregisterHotKey(right, 1) };
@@ -360,8 +410,18 @@ mod tests {
     fn per_action_hotkeys_validate_register_rollback_and_sync() {
         let create = || unsafe {
             CreateWindowExW(
-                0, wide("STATIC").as_ptr(), wide("action-key-test").as_ptr(),
-                0, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), std::ptr::null(),
+                0,
+                wide("STATIC").as_ptr(),
+                wide("action-key-test").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
             )
         };
         let host = create();
@@ -376,11 +436,18 @@ mod tests {
 
         assert!(Hotkeys::validate_action_hotkey(&settings, echo, "Ctrl+Alt+Shift+F16").is_err());
         assert!(Hotkeys::validate_action_hotkey(&settings, echo, "Ctrl+Alt+Shift+F17").is_err());
-        let (canonical, combo) = Hotkeys::validate_action_hotkey(&settings, echo, "ctrl+alt+shift+f18").unwrap().unwrap();
+        let (canonical, combo) =
+            Hotkeys::validate_action_hotkey(&settings, echo, "ctrl+alt+shift+f18")
+                .unwrap()
+                .unwrap();
         assert_eq!(canonical, "Ctrl+Alt+Shift+F18");
-        settings.action_hotkeys.insert(echo.into(), canonical.clone());
+        settings
+            .action_hotkeys
+            .insert(echo.into(), canonical.clone());
         assert!(Hotkeys::validate_action_hotkey(&settings, wb, "Ctrl+Alt+Shift+F18").is_err());
-        assert!(Hotkeys::validate_action_hotkey(&settings, echo, "").unwrap().is_none());
+        assert!(Hotkeys::validate_action_hotkey(&settings, echo, "")
+            .unwrap()
+            .is_none());
 
         let mut colliding = settings.clone();
         colliding.launcher_hotkey = "Ctrl+Alt+Shift+F18".into();
@@ -391,16 +458,24 @@ mod tests {
         assert!(keys.initial(host, host_combos));
 
         // Rollback on persist failure must release the newly registered OS hotkey.
-        assert!(keys.replace_action(host, echo, Some(combo), || Err("磁盘冲突".into())).is_err());
+        assert!(keys
+            .replace_action(host, echo, Some(combo), || Err("磁盘冲突".into()))
+            .is_err());
         assert!(!keys.holds(combo.0 & 15, combo.1));
         assert_ne!(unsafe { RegisterHotKey(other, 1, combo.0, combo.1) }, 0);
         // OS collision by another window must fail before persist runs.
         let persisted = Cell::new(false);
-        assert!(keys.replace_action(host, echo, Some(combo), || { persisted.set(true); Ok(()) }).is_err());
+        assert!(keys
+            .replace_action(host, echo, Some(combo), || {
+                persisted.set(true);
+                Ok(())
+            })
+            .is_err());
         assert!(!persisted.get());
         unsafe { UnregisterHotKey(other, 1) };
 
-        keys.replace_action(host, echo, Some(combo), || Ok(())).unwrap();
+        keys.replace_action(host, echo, Some(combo), || Ok(()))
+            .unwrap();
         assert!(keys.holds(combo.0 & 15, combo.1));
         let (id, packed) = keys.fixture_action_message(echo).unwrap();
         assert_eq!(keys.action_id(id, packed), Some(echo));

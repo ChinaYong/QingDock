@@ -21,7 +21,11 @@ use windows_sys::Win32::{
 pub const MAX_KEY_LEN: usize = 2560;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Namespace { Shared, Host, MachineTranslation }
+pub(crate) enum Namespace {
+    Shared,
+    Host,
+    MachineTranslation,
+}
 
 // The Credential Manager target name comparison is case-insensitive. Encode the
 // exact endpoint and delimit all components, so two case-sensitive paths and
@@ -40,7 +44,10 @@ pub(crate) fn target_for_endpoint(scope: &Path, id: &str, endpoint: &url::Url) -
 }
 
 pub(crate) fn target_for_endpoint_in(
-    scope: &Path, id: &str, endpoint: &url::Url, namespace: Namespace,
+    scope: &Path,
+    id: &str,
+    endpoint: &url::Url,
+    namespace: Namespace,
 ) -> Res<String> {
     use std::fmt::Write;
     let mut key = String::from(match namespace {
@@ -80,7 +87,10 @@ pub fn validate_header(key: &str) -> Res<()> {
 
 fn store_error(action: &str, e: io::Error) -> String {
     // Do not include arguments or key bytes in errors that can appear in logs.
-    format!("无法{action} Windows 凭据（错误 {}）。", e.raw_os_error().unwrap_or(0))
+    format!(
+        "无法{action} Windows 凭据（错误 {}）。",
+        e.raw_os_error().unwrap_or(0)
+    )
 }
 
 fn not_found(e: &io::Error) -> bool {
@@ -116,13 +126,16 @@ pub fn exists(target: &str) -> bool {
 }
 
 pub fn read(target: &str) -> Res<Option<String>> {
-    let Some(c) = get(target)? else { return Ok(None) };
+    let Some(c) = get(target)? else {
+        return Ok(None);
+    };
     let data = unsafe { c.0.as_ref() }.ok_or("Windows 返回了空凭据。")?;
     if data.CredentialBlob.is_null() || data.CredentialBlobSize as usize > MAX_KEY_LEN {
         return Err("Windows 返回了无效的 API 凭据。".into());
     }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(data.CredentialBlob, data.CredentialBlobSize as usize) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.CredentialBlob, data.CredentialBlobSize as usize)
+    };
     let key = std::str::from_utf8(bytes).map_err(|_| "已保存的 API 密钥格式不正确。")?;
     validate(key)?;
     Ok(Some(key.to_owned()))
@@ -218,7 +231,9 @@ impl Changes {
                 }
             }
             if !restored {
-                return Err(format!("{error} 部分 API 凭据无法还原；请在模型连接中重新填写。"));
+                return Err(format!(
+                    "{error} 部分 API 凭据无法还原；请在模型连接中重新填写。"
+                ));
             }
             return Err(error);
         }
@@ -234,8 +249,10 @@ mod tests {
     #[test]
     fn host_credentials_have_a_separate_target_even_for_identical_connections() {
         let provider = Provider {
-            id: "same".into(), model: "same-model".into(),
-            url: "https://example.invalid/v1/chat/completions".into(), token_env: None,
+            id: "same".into(),
+            model: "same-model".into(),
+            url: "https://example.invalid/v1/chat/completions".into(),
+            token_env: None,
         };
         let profile = Path::new("fixture-profile");
         let shared = target(profile, &provider).unwrap();
@@ -279,7 +296,9 @@ mod tests {
             |name| Ok(storage.borrow().get(name).cloned()),
             |name, value| {
                 if let Some(value) = value {
-                    storage.borrow_mut().insert(name.to_owned(), value.to_owned());
+                    storage
+                        .borrow_mut()
+                        .insert(name.to_owned(), value.to_owned());
                 } else {
                     storage.borrow_mut().remove(name);
                 }

@@ -10,7 +10,10 @@ use crate::{
     plugins::{self, Pins, Registry, ReopenOutput, Run, Surface},
     search::{SearchKey, SearchQuery},
 };
-use std::{cmp::Reverse, path::{Path, PathBuf}};
+use std::{
+    cmp::Reverse,
+    path::{Path, PathBuf},
+};
 
 pub(crate) struct IndexedApp {
     pub(crate) label: String,
@@ -19,8 +22,16 @@ pub(crate) struct IndexedApp {
 }
 
 pub(crate) enum SurfaceInput<'a> {
-    Home { raw: &'a str, object: &'a HostInput },
-    Pick { raw: &'a str, object: &'a HostInput, kinds: &'a [ShellItemKind], unavailable: bool },
+    Home {
+        raw: &'a str,
+        object: &'a HostInput,
+    },
+    Pick {
+        raw: &'a str,
+        object: &'a HostInput,
+        kinds: &'a [ShellItemKind],
+        unavailable: bool,
+    },
 }
 
 pub(crate) const HOME_RECENT_FOLDED: usize = 12;
@@ -41,17 +52,28 @@ impl<'a> SurfaceQuery<'a> {
     pub(crate) fn new(input: SurfaceInput<'a>) -> Self {
         let (surface, raw, object, kinds, unavailable) = match input {
             SurfaceInput::Home { raw, object } => (Surface::Launcher, raw, object, &[][..], false),
-            SurfaceInput::Pick { raw, object, kinds, unavailable } => (Surface::Selection, raw, object, kinds, unavailable),
+            SurfaceInput::Pick {
+                raw,
+                object,
+                kinds,
+                unavailable,
+            } => (Surface::Selection, raw, object, kinds, unavailable),
         };
         let launcher = surface == Surface::Launcher;
         let home_object = launcher && object.kind() != InputKind::None;
-        let (query, command_only) = if launcher && !home_object { plugins::launcher_text_query(raw) }
-            else { (raw.trim(), false) };
+        let (query, command_only) = if launcher && !home_object {
+            plugins::launcher_text_query(raw)
+        } else {
+            (raw.trim(), false)
+        };
         // Pick receives one Shell kind per captured path. A missing or extra
         // record is an incomplete receipt, not a smaller or empty selection.
         // Unknown is itself a record: generic path-only actions can still
         // accept the whole group, without treating those items as files.
-        let incomplete_files = !launcher && object.as_files().is_some_and(|paths| paths.len() != kinds.len());
+        let incomplete_files = !launcher
+            && object
+                .as_files()
+                .is_some_and(|paths| paths.len() != kinds.len());
         let payload = if unavailable || incomplete_files {
             None
         } else if object.kind() != InputKind::None {
@@ -62,8 +84,15 @@ impl<'a> SurfaceQuery<'a> {
             HostInput::text(if launcher { query } else { raw }).ok()
         };
         Self {
-            surface, raw, query, payload, kinds, command_only, home_object,
-            confirmed_pick_empty: false, expanded_home_recents: false,
+            surface,
+            raw,
+            query,
+            payload,
+            kinds,
+            command_only,
+            home_object,
+            confirmed_pick_empty: false,
+            expanded_home_recents: false,
         }
     }
 
@@ -78,14 +107,18 @@ impl<'a> SurfaceQuery<'a> {
     }
 
     pub(crate) fn pick_files(&self) -> Option<&HostInput> {
-        self.payload.as_ref().filter(|input| self.surface == Surface::Selection && input.kind() == InputKind::FileList)
+        self.payload.as_ref().filter(|input| {
+            self.surface == Surface::Selection && input.kind() == InputKind::FileList
+        })
     }
 
     /// Resolve activation input exactly as H1 did when rendering a non-object
     /// Home candidate. The native caller still has to prove current ownership.
     #[cfg(windows)]
     pub(crate) fn home_external_payload(&self) -> Option<(&HostInput, bool)> {
-        if self.surface != Surface::Launcher || self.home_object { return None; }
+        if self.surface != Surface::Launcher || self.home_object {
+            return None;
+        }
         let input = self.payload.as_ref()?;
         (input.kind() != InputKind::None || self.command_only).then_some((input, self.command_only))
     }
@@ -94,18 +127,25 @@ impl<'a> SurfaceQuery<'a> {
     // It is not authority to read the clipboard, raster or a path.
     #[cfg(windows)]
     pub(crate) fn home_external_object(&self) -> Option<&HostInput> {
-        self.payload.as_ref().filter(|_| self.surface == Surface::Launcher && self.home_object)
+        self.payload
+            .as_ref()
+            .filter(|_| self.surface == Surface::Launcher && self.home_object)
     }
 
     // Reuse the candidate's typed input without rereading the source window.
     #[cfg(windows)]
     pub(crate) fn pick_external_text(&self) -> Option<&HostInput> {
-        self.payload.as_ref().filter(|input|
-            self.surface == Surface::Selection && input.kind() == InputKind::Text)
+        self.payload
+            .as_ref()
+            .filter(|input| self.surface == Surface::Selection && input.kind() == InputKind::Text)
     }
 
     pub(crate) fn home_highlight_query(&self) -> &'a str {
-        if self.surface == Surface::Launcher { self.query } else { "" }
+        if self.surface == Surface::Launcher {
+            self.query
+        } else {
+            ""
+        }
     }
 }
 
@@ -123,7 +163,11 @@ pub(crate) struct Catalog<'a> {
 
 /// User jobs serialize in one host and share its monotonically increasing
 /// IDs: eligible terminal jobs finish in that order, with no history needed.
-pub(crate) fn reopen_output(quick: Option<u64>, translation: Option<u64>, confirmed: bool) -> Option<ReopenOutput> {
+pub(crate) fn reopen_output(
+    quick: Option<u64>,
+    translation: Option<u64>,
+    confirmed: bool,
+) -> Option<ReopenOutput> {
     if let Some(id) = translation.filter(|id| confirmed && quick.is_none_or(|quick| quick < *id)) {
         return Some(ReopenOutput::Translation(id));
     }
@@ -147,20 +191,38 @@ pub(crate) struct Plan<T> {
 }
 
 pub(crate) fn plan<T>(
-    q: &SurfaceQuery<'_>, catalog: Catalog<'_>, extras: impl IntoIterator<Item = (i32, (String, T))>,
+    q: &SurfaceQuery<'_>,
+    catalog: Catalog<'_>,
+    extras: impl IntoIterator<Item = (i32, (String, T))>,
 ) -> Plan<T> {
-    let Catalog { registry, pins, apps, history, settings, terminal_quick_output, terminal_pick_translation } = catalog;
+    let Catalog {
+        registry,
+        pins,
+        apps,
+        history,
+        settings,
+        terminal_quick_output,
+        terminal_pick_translation,
+    } = catalog;
     let launcher = q.surface == Surface::Launcher;
     let blank_home = launcher && !q.home_object && q.raw.trim().is_empty();
     // Unavailable is deliberately not HostInput::None; an error never
     // inherits generic no-selection shortcuts or pinned apps.
     let kind = q.payload.as_ref().map_or(InputKind::Text, HostInput::kind);
     let object = matches!(kind, InputKind::Image | InputKind::FileList);
-    let mut matches = q.payload.as_ref().map(|input| {
-        if launcher && !q.home_object { registry.query_launcher_input(input, q.command_only, q.raw) }
-        else if launcher { registry.query_input(q.surface, input, q.command_only) }
-        else { registry.query_pick(input, q.kinds) }
-    }).unwrap_or_default();
+    let mut matches = q
+        .payload
+        .as_ref()
+        .map(|input| {
+            if launcher && !q.home_object {
+                registry.query_launcher_input(input, q.command_only, q.raw)
+            } else if launcher {
+                registry.query_input(q.surface, input, q.command_only)
+            } else {
+                registry.query_pick(input, q.kinds)
+            }
+        })
+        .unwrap_or_default();
     let mut filtered_out = false;
     if q.home_object && !q.query.is_empty() {
         let had_compatible = !matches.is_empty();
@@ -174,64 +236,119 @@ pub(crate) fn plan<T>(
     for mut hit in matches {
         // Legacy empty presentation can still offer built-ins. Only a
         // complete, owned Pick receipt admits the external no-input actions.
-        if !launcher && kind == InputKind::None && !q.confirmed_pick_empty
+        if !launcher
+            && kind == InputKind::None
+            && !q.confirmed_pick_empty
             && matches!(hit.run, Run::External { .. } | Run::ExternalWindow { .. })
         {
             continue;
         }
         if let Run::ReopenProcessOutput { receipt } = &mut hit.run {
-            let Some(output) = reopen_output(terminal_quick_output, terminal_pick_translation, q.confirmed_pick_empty)
-                else { continue; };
+            let Some(output) = reopen_output(
+                terminal_quick_output,
+                terminal_pick_translation,
+                q.confirmed_pick_empty,
+            ) else {
+                continue;
+            };
             if let ReopenOutput::Translation(_) = output {
                 hit.title = "重开上次输出（翻译）".into();
             }
             *receipt = Some(output);
         }
         let pinned = pins.pinned(hit.surface, &hit.id);
-        if launcher && kind == InputKind::None && !q.command_only && !(blank_home && pinned) { continue; }
+        if launcher && kind == InputKind::None && !q.command_only && !(blank_home && pinned) {
+            continue;
+        }
         let label = if hit.plugin.is_empty() {
             format!("工具  ·  {}", hit.title)
         } else {
-            registry.packages.iter().find(|p| p.id == hit.plugin)
-                .map(|p| format!("{}  ·  {}", p.name, hit.title)).unwrap_or_else(|| hit.title.clone())
+            registry
+                .packages
+                .iter()
+                .find(|p| p.id == hit.plugin)
+                .map(|p| format!("{}  ·  {}", p.name, hit.title))
+                .unwrap_or_else(|| hit.title.clone())
         };
-        let label = if pinned { format!("★  {label}") } else { label };
-        let row = (pins.adjust(&hit), (label, Target::Registered(Box::new(hit))));
-        if blank_home && pinned { home_pins.push(row); } else { rows.push(row); }
+        let label = if pinned {
+            format!("★  {label}")
+        } else {
+            label
+        };
+        let row = (
+            pins.adjust(&hit),
+            (label, Target::Registered(Box::new(hit))),
+        );
+        if blank_home && pinned {
+            home_pins.push(row);
+        } else {
+            rows.push(row);
+        }
     }
     // Registered, specialized rows, then applications is the old stable tie
     // order. An extra supplied by the owner does not inherit registry/MRU keys.
-    rows.extend(extras.into_iter().map(|(score, (label, target))| (score, (label, Target::Extra(target)))));
+    rows.extend(
+        extras
+            .into_iter()
+            .map(|(score, (label, target))| (score, (label, Target::Extra(target)))),
+    );
     if (!object && launcher && !q.command_only) || (!launcher && kind == InputKind::None) {
         let existing = |paths: &[PathBuf], target: &Path| paths.iter().position(|p| p == target);
         let empty_dashboard = launcher && q.query.is_empty();
         let searched = SearchQuery::new(q.query);
         for a in apps {
-            let pinned = existing(if launcher { &history.launcher } else { &history.panel }, &a.path);
+            let pinned = existing(
+                if launcher {
+                    &history.launcher
+                } else {
+                    &history.panel
+                },
+                &a.path,
+            );
             if let Some(index) = pinned.filter(|_| blank_home) {
-                home_pins.push((200 - index as i32, (format!("★  {}", a.label), Target::App(a.path.clone()))));
+                home_pins.push((
+                    200 - index as i32,
+                    (format!("★  {}", a.label), Target::App(a.path.clone())),
+                ));
                 continue;
             }
             let score = if !launcher {
-                let Some(i) = pinned else { continue; };
+                let Some(i) = pinned else {
+                    continue;
+                };
                 90 - i as i32
             } else if empty_dashboard {
-                let Some(i) = existing(&history.recent, &a.path) else { continue; };
+                let Some(i) = existing(&history.recent, &a.path) else {
+                    continue;
+                };
                 200 - i as i32
             } else {
                 let base = a.search.rank_query_with(&searched, settings.double_pinyin);
-                if base < 0 { continue; }
+                if base < 0 {
+                    continue;
+                }
                 base + if pinned.is_some() { 4 } else { 0 }
             };
             let prefix = if pinned.is_some() { "★  " } else { "" };
-            rows.push((score, (format!("{prefix}{}", a.label), Target::App(a.path.clone()))));
+            rows.push((
+                score,
+                (format!("{prefix}{}", a.label), Target::App(a.path.clone())),
+            ));
         }
     }
 
     let home_recent_count = if blank_home { rows.len() } else { 0 };
     let limit = if blank_home {
-        if q.expanded_home_recents { home_recent_count } else { HOME_RECENT_FOLDED }
-    } else if q.home_object { 12 } else { 80 };
+        if q.expanded_home_recents {
+            home_recent_count
+        } else {
+            HOME_RECENT_FOLDED
+        }
+    } else if q.home_object {
+        12
+    } else {
+        80
+    };
     let mut default_row = 0;
     if launcher && !q.query.is_empty() && kind == InputKind::Text {
         let order = history.order();
@@ -240,7 +357,9 @@ pub(crate) fn plan<T>(
             let rank = match target {
                 Target::App(path) => order.app(path),
                 Target::Registered(hit) => launcher_history::registered_key(hit)
-                    .filter(|(group, id)| *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id))
+                    .filter(|(group, id)| {
+                        *group != launcher_history::PRESET_HISTORY || preset_ids.contains(id)
+                    })
                     .and_then(|key| order.action(key)),
                 Target::Extra(_) => None,
             };
@@ -253,19 +372,26 @@ pub(crate) fn plan<T>(
         let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
         // A user's first Enter on a new object must not turn into a
         // clipboard write just because a copy action moved up visually.
-        let original = indexed.iter().max_by_key(|(index, (score, _))|
-            (*score, Reverse(*index))).map(|(index, _)| *index);
+        let original = indexed
+            .iter()
+            .max_by_key(|(index, (score, _))| (*score, Reverse(*index)))
+            .map(|(index, _)| *index);
         indexed.sort_by_cached_key(|(_, (score, (_, target)))| {
             let rank = match target {
                 Target::Registered(hit) => launcher_history::file_copy_action_id(hit)
                     .and_then(|id| order.action((launcher_history::FILE_COPY_HISTORY, id)))
-                    .or_else(|| launcher_history::file_process_key(hit)
-                        .and_then(|(group, id)| order.action((&group, &id)))),
+                    .or_else(|| {
+                        launcher_history::file_process_key(hit)
+                            .and_then(|(group, id)| order.action((&group, &id)))
+                    }),
                 _ => None,
             };
             launcher_history::sort_key(rank, *score)
         });
-        default_row = indexed.iter().position(|(index, _)| Some(*index) == original).unwrap_or(0);
+        default_row = indexed
+            .iter()
+            .position(|(index, _)| Some(*index) == original)
+            .unwrap_or(0);
         if default_row >= limit {
             let original = indexed.remove(default_row);
             default_row = limit - 1;
@@ -281,7 +407,11 @@ pub(crate) fn plan<T>(
     rows.extend(home_pins);
     Plan {
         rows: rows.into_iter().map(|row| row.1).collect(),
-        blank_home, home_recent_count, home_pinned_start, filtered_out, default_row,
+        blank_home,
+        home_recent_count,
+        home_pinned_start,
+        filtered_out,
+        default_row,
     }
 }
 
@@ -297,23 +427,39 @@ mod tests {
         fn create() -> Self {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("qingdock-candidates-{}-{stamp:x}-{}",
-                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "qingdock-candidates-{}-{stamp:x}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
     impl Drop for Profile {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn app(label: &str) -> IndexedApp {
-        IndexedApp { label: label.into(), path: label.into(), search: SearchKey::new(label) }
+        IndexedApp {
+            label: label.into(),
+            path: label.into(),
+            search: SearchKey::new(label),
+        }
     }
 
     fn labels<T>(output: &Plan<T>) -> Vec<&str> {
-        output.rows.iter().map(|(label, _)| label.as_str()).collect()
+        output
+            .rows
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect()
     }
 
     #[test]
@@ -323,17 +469,31 @@ mod tests {
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let pins = Pins::default();
         let mut history = AppHistory::default();
-        let mut apps: Vec<_> = (1..=15).map(|n| app(&format!("Fixture App {n:02}"))).collect();
-        for item in &apps { history.touch(&item.path); }
+        let mut apps: Vec<_> = (1..=15)
+            .map(|n| app(&format!("Fixture App {n:02}")))
+            .collect();
+        for item in &apps {
+            history.touch(&item.path);
+        }
         history.touch(Path::new("Missing From Index"));
         apps.push(app("Fixture App Unopened"));
         let none = HostInput::None;
-        let plan_home = |raw, expanded| plan::<()>(
-            &SurfaceQuery::new(SurfaceInput::Home { raw, object: &none }).with_expanded_home_recents(expanded),
-            Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            [],
-        );
+        let plan_home = |raw, expanded| {
+            plan::<()>(
+                &SurfaceQuery::new(SurfaceInput::Home { raw, object: &none })
+                    .with_expanded_home_recents(expanded),
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &apps,
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                [],
+            )
+        };
         let folded = plan_home("", false);
         let expanded = plan_home("", true);
         assert_eq!(folded.home_recent_count, 15);
@@ -342,7 +502,10 @@ mod tests {
         assert_eq!(labels(&folded), &labels(&expanded)[..12]);
         assert_eq!(labels(&expanded)[0], "Fixture App 15");
         assert_eq!(labels(&expanded)[14], "Fixture App 01");
-        assert_eq!(labels(&plan_home("Fixture App", false)), labels(&plan_home("Fixture App", true)));
+        assert_eq!(
+            labels(&plan_home("Fixture App", false)),
+            labels(&plan_home("Fixture App", true))
+        );
     }
 
     #[test]
@@ -356,14 +519,27 @@ mod tests {
         history.touch(&apps[1].path);
         history.launcher = [apps[2].path.clone(), apps[1].path.clone(), "Missing".into()].into();
         let plan = plan::<()>(
-            &SurfaceQuery::new(SurfaceInput::Home { raw: "", object: &HostInput::None }),
-            Catalog { registry: &registry, pins: &Pins::default(), apps: &apps, history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
+            &SurfaceQuery::new(SurfaceInput::Home {
+                raw: "",
+                object: &HostInput::None,
+            }),
+            Catalog {
+                registry: &registry,
+                pins: &Pins::default(),
+                apps: &apps,
+                history: &history,
+                settings: &settings,
+                terminal_quick_output: None,
+                terminal_pick_translation: None,
+            },
             [],
         );
         assert_eq!(plan.home_pinned_start, Some(1));
         assert_eq!(plan.home_recent_count, 1);
-        assert_eq!(labels(&plan), ["Recent", "★  Never Opened", "★  Also Recent"]);
+        assert_eq!(
+            labels(&plan),
+            ["Recent", "★  Never Opened", "★  Also Recent"]
+        );
     }
 
     #[test]
@@ -384,9 +560,21 @@ mod tests {
         let pins = Pins::default();
         let history = AppHistory::default();
         let none = HostInput::None;
-        let make = |registry: &Registry, input| plan::<()>(&SurfaceQuery::new(input),
-            Catalog { registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None }, []);
+        let make = |registry: &Registry, input| {
+            plan::<()>(
+                &SurfaceQuery::new(input),
+                Catalog {
+                    registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                [],
+            )
+        };
         const EMPTY: &str = "本次无文字，可输入关键字＋空格＋文字";
         const CONFIRM: &str = "执行前确认";
         const DIRECT: &str = "不经确认直接执行";
@@ -395,33 +583,105 @@ mod tests {
             (">", "ticket", None, "", EMPTY, DIRECT),
             ("ec", "echo", None, "", EMPTY, CONFIRM),
             ("echo", "echo", None, "", EMPTY, CONFIRM),
-            ("echo 轻坞", "echo", None, "轻坞", "传入关键字后的文字", CONFIRM),
-            ("票据：前缀/合成示例", "ticket", None, "合成示例", "传入正则捕获的第 2 组", DIRECT),
-            ("前缀 ID=2048 尾部", "ticket", None, "前缀 ID=2048 尾部", "传入整段输入，不限于正则命中部分", DIRECT),
+            (
+                "echo 轻坞",
+                "echo",
+                None,
+                "轻坞",
+                "传入关键字后的文字",
+                CONFIRM,
+            ),
+            (
+                "票据：前缀/合成示例",
+                "ticket",
+                None,
+                "合成示例",
+                "传入正则捕获的第 2 组",
+                DIRECT,
+            ),
+            (
+                "前缀 ID=2048 尾部",
+                "ticket",
+                None,
+                "前缀 ID=2048 尾部",
+                "传入整段输入，不限于正则命中部分",
+                DIRECT,
+            ),
             (RAW_URL, "ticket", None, RAW_URL, "传入完整网址", DIRECT),
-            ("ticket 合成示例!", "ticket", None, "合成示例!", "传入关键字后的文字", DIRECT),
+            (
+                "ticket 合成示例!",
+                "ticket",
+                None,
+                "合成示例!",
+                "传入关键字后的文字",
+                DIRECT,
+            ),
             ("tk", "ticket", Some("tk"), "", EMPTY, DIRECT),
-            ("TK 别名输入", "ticket", Some("tk"), "别名输入", "传入关键字后的文字", DIRECT),
-            ("fixed 合成示例", "fixed", None, "合成示例", "不传入搜索文字（已关闭）", CONFIRM),
+            (
+                "TK 别名输入",
+                "ticket",
+                Some("tk"),
+                "别名输入",
+                "传入关键字后的文字",
+                DIRECT,
+            ),
+            (
+                "fixed 合成示例",
+                "fixed",
+                None,
+                "合成示例",
+                "不传入搜索文字（已关闭）",
+                CONFIRM,
+            ),
         ] {
-            let rows = make(&registry, SurfaceInput::Home { raw: query, object: &none });
+            let rows = make(
+                &registry,
+                SurfaceInput::Home {
+                    raw: query,
+                    object: &none,
+                },
+            );
             let hit = rows.rows.iter().find_map(|(_, row)| match row {
                 Target::Registered(hit) if matches!(&hit.run, Run::Shortcut(s) if s.keyword == keyword) => Some(hit),
                 _ => None,
             }).unwrap_or_else(|| panic!("missing {keyword} for {query}"));
             assert_eq!(hit.input, payload);
-            let label = alias.map_or_else(|| format!("关键字：{keyword}"), |key| format!("附加关键字：{key}"));
-            assert_eq!(hit.home_shortcut_usage(), Some(format!("{label}\r\n{effect}\r\n{confirmation}")));
+            let label = alias.map_or_else(
+                || format!("关键字：{keyword}"),
+                |key| format!("附加关键字：{key}"),
+            );
+            assert_eq!(
+                hit.home_shortcut_usage(),
+                Some(format!("{label}\r\n{effect}\r\n{confirmation}"))
+            );
         }
 
-        let pick = || SurfaceInput::Pick { raw: "票据：前缀/合成示例", object: &none, kinds: &[], unavailable: false };
+        let pick = || SurfaceInput::Pick {
+            raw: "票据：前缀/合成示例",
+            object: &none,
+            kinds: &[],
+            unavailable: false,
+        };
         assert!(make(&registry, pick()).rows.iter().any(|(_, row)| matches!(row, Target::Registered(hit)
             if hit.id == "qingdock.shortcuts/ticket" && hit.input == "合成示例" && hit.home_shortcut_usage().is_none())));
-        std::fs::write(profile.0.join(plugins::VISIBILITY_FILE),
-            r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        std::fs::write(
+            profile.0.join(plugins::VISIBILITY_FILE),
+            r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#,
+        )
+        .unwrap();
         let hidden = Registry::load(&settings, &profile.0, &profile.0);
-        assert!(!make(&hidden, SurfaceInput::Home { raw: ">", object: &none }).rows.iter().any(|(_, row)|
-            matches!(row, Target::Registered(hit) if hit.plugin == plugins::SHORTCUTS)));
+        assert!(!make(
+            &hidden,
+            SurfaceInput::Home {
+                raw: ">",
+                object: &none
+            }
+        )
+        .rows
+        .iter()
+        .any(
+            |(_, row)| matches!(row, Target::Registered(hit) if hit.plugin == plugins::SHORTCUTS)
+        ));
         assert!(make(&hidden, pick()).rows.iter().any(|(_, row)|
             matches!(row, Target::Registered(hit) if hit.id == "qingdock.shortcuts/ticket")));
     }
@@ -433,33 +693,72 @@ mod tests {
         let other = profile.0.join("plugins/other");
         std::fs::create_dir_all(&sample).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(sample.join("plugin.json"), include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
-        std::fs::write(other.join("plugin.json"), r#"{
+        std::fs::write(
+            sample.join("plugin.json"),
+            include_str!("../assets/sample/url-inspect/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("plugin.json"),
+            r#"{
             "ApiVersion":1,"Id":"fixture.other-url","Name":"网址拆解（示例）","Version":"1",
             "Actions":[{"Id":"inspect","Title":"拆解网址","Surfaces":["Launcher","Selection"],
               "Match":[{"Kind":"Url"}],"Run":{"Kind":"Process","Path":"owned-placeholder.exe"}}]
-        }"#).unwrap();
-        std::fs::write(profile.0.join("plugins-enabled.json"),
-            r#"{"example.url-inspect":true,"fixture.other-url":true}"#).unwrap();
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profile.0.join("plugins-enabled.json"),
+            r#"{"example.url-inspect":true,"fixture.other-url":true}"#,
+        )
+        .unwrap();
         let settings = Settings::default();
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let pins = Pins::default();
         let history = AppHistory::default();
         let none = HostInput::None;
-        let make = |registry: &Registry, input: SurfaceInput<'_>| plan(&SurfaceQuery::new(input),
-            Catalog { registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            std::iter::empty::<(i32, (String, ()))>());
+        let make = |registry: &Registry, input: SurfaceInput<'_>| {
+            plan(
+                &SurfaceQuery::new(input),
+                Catalog {
+                    registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                std::iter::empty::<(i32, (String, ()))>(),
+            )
+        };
         let is_target = |action: &Target<()>, id: &str| matches!(action, Target::Registered(hit) if hit.id == id);
         for (surface, input) in [
-            (Surface::Launcher, SurfaceInput::Home { raw: RAW_URL, object: &none }),
-            (Surface::Selection, SurfaceInput::Pick { raw: RAW_URL, object: &none, kinds: &[], unavailable: false }),
+            (
+                Surface::Launcher,
+                SurfaceInput::Home {
+                    raw: RAW_URL,
+                    object: &none,
+                },
+            ),
+            (
+                Surface::Selection,
+                SurfaceInput::Pick {
+                    raw: RAW_URL,
+                    object: &none,
+                    kinds: &[],
+                    unavailable: false,
+                },
+            ),
         ] {
             let p = make(&registry, input);
             let mut labels = Vec::new();
             for id in [plugins::URL_INSPECT, "fixture.other-url/inspect"] {
-                let Some((label, Target::Registered(hit))) = p.rows.iter().find(|(_, action)| is_target(action, id))
-                    else { panic!("each external package must be eligible on both real surfaces"); };
+                let Some((label, Target::Registered(hit))) =
+                    p.rows.iter().find(|(_, action)| is_target(action, id))
+                else {
+                    panic!("each external package must be eligible on both real surfaces");
+                };
                 labels.push(label);
                 assert_eq!((hit.surface, hit.input.as_str()), (surface, RAW_URL));
                 assert!(matches!(&hit.run, Run::External { action, .. } if action == "inspect"));
@@ -469,22 +768,51 @@ mod tests {
 
         for prefix in ["url ", ">url "] {
             let raw = format!("{prefix}{RAW_URL}");
-            let p = make(&registry, SurfaceInput::Home { raw: &raw, object: &none });
-            assert!(p.rows.iter().any(|(_, action)| matches!(action, Target::Registered(hit)
+            let p = make(
+                &registry,
+                SurfaceInput::Home {
+                    raw: &raw,
+                    object: &none,
+                },
+            );
+            assert!(p
+                .rows
+                .iter()
+                .any(|(_, action)| matches!(action, Target::Registered(hit)
                 if hit.id == plugins::URL_INSPECT && hit.input == RAW_URL)));
-            assert!(!p.rows.iter().any(|(_, action)| is_target(action, "fixture.other-url/inspect")));
+            assert!(!p
+                .rows
+                .iter()
+                .any(|(_, action)| is_target(action, "fixture.other-url/inspect")));
         }
 
-        std::fs::write(profile.0.join("plugins-enabled.json"),
-            format!(r#"{{"example.url-inspect":true,"{OTHER}":false}}"#)).unwrap();
+        std::fs::write(
+            profile.0.join("plugins-enabled.json"),
+            format!(r#"{{"example.url-inspect":true,"{OTHER}":false}}"#),
+        )
+        .unwrap();
         let disabled = Registry::load(&settings, &profile.0, &profile.0);
         for input in [
-            SurfaceInput::Home { raw: RAW_URL, object: &none },
-            SurfaceInput::Pick { raw: RAW_URL, object: &none, kinds: &[], unavailable: false },
+            SurfaceInput::Home {
+                raw: RAW_URL,
+                object: &none,
+            },
+            SurfaceInput::Pick {
+                raw: RAW_URL,
+                object: &none,
+                kinds: &[],
+                unavailable: false,
+            },
         ] {
             let p = make(&disabled, input);
-            assert!(p.rows.iter().any(|(_, action)| is_target(action, plugins::URL_INSPECT)));
-            assert!(!p.rows.iter().any(|(_, action)| is_target(action, "fixture.other-url/inspect")));
+            assert!(p
+                .rows
+                .iter()
+                .any(|(_, action)| is_target(action, plugins::URL_INSPECT)));
+            assert!(!p
+                .rows
+                .iter()
+                .any(|(_, action)| is_target(action, "fixture.other-url/inspect")));
         }
     }
 
@@ -497,43 +825,97 @@ mod tests {
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let mut pins = Pins::default();
         let none = HostInput::None;
-        let apps: Vec<_> = ["sys recent", "sys first", "sys second", "sys last used", "unmatched recent"]
-            .into_iter().map(app).chain((0..13).map(|i| app(&format!("Other-{i}")))).collect();
+        let apps: Vec<_> = [
+            "sys recent",
+            "sys first",
+            "sys second",
+            "sys last used",
+            "unmatched recent",
+        ]
+        .into_iter()
+        .map(app)
+        .chain((0..13).map(|i| app(&format!("Other-{i}"))))
+        .collect();
         let path = |label: &str| PathBuf::from(label);
         let mut history = AppHistory::default();
         history.touch(&path("sys recent"));
         history.complete_action(Some((String::new(), plugins::SYSTEM_RESOURCE.into())), true);
         history.touch(&path("sys last used"));
         history.touch(&path("unmatched recent"));
-        for index in 0..13 { history.touch(&path(&format!("Other-{index}"))); }
+        for index in 0..13 {
+            history.touch(&path(&format!("Other-{index}")));
+        }
         history.panel.push(path("sys first"));
         assert!(pins.toggle(Surface::Selection, plugins::SYSTEM_RESOURCE));
-        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &apps, history: &history,
-            settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
-        let make = |input| plan(&SurfaceQuery::new(input), catalog(), Vec::<(i32, (String, ()))>::new());
-        let home = make(SurfaceInput::Home { raw: "sys", object: &none });
+        let catalog = || Catalog {
+            registry: &registry,
+            pins: &pins,
+            apps: &apps,
+            history: &history,
+            settings: &settings,
+            terminal_quick_output: None,
+            terminal_pick_translation: None,
+        };
+        let make = |input| {
+            plan(
+                &SurfaceQuery::new(input),
+                catalog(),
+                Vec::<(i32, (String, ()))>::new(),
+            )
+        };
+        let home = make(SurfaceInput::Home {
+            raw: "sys",
+            object: &none,
+        });
         let names = labels(&home);
         let position = |s| names.iter().position(|&name| name == s).unwrap();
         assert!(position("sys last used") < position("工具  ·  系统资源速览"));
         assert!(position("工具  ·  系统资源速览") < position("sys recent"));
         assert!(position("sys first") < position("sys second"));
         assert!(!names.contains(&"unmatched recent"));
-        let blank = make(SurfaceInput::Home { raw: " \t", object: &none });
+        let blank = make(SurfaceInput::Home {
+            raw: " \t",
+            object: &none,
+        });
         assert!(blank.blank_home);
         assert_eq!(blank.rows.len(), 12);
         assert_eq!(labels(&blank)[0], "Other-12");
-        assert!(blank.rows.iter().all(|(_, action)| matches!(action, Target::App(_))));
+        assert!(blank
+            .rows
+            .iter()
+            .all(|(_, action)| matches!(action, Target::App(_))));
 
-        let command = make(SurfaceInput::Home { raw: ">sys", object: &none });
+        let command = make(SurfaceInput::Home {
+            raw: ">sys",
+            object: &none,
+        });
         assert!(!command.blank_home && command.rows.is_empty());
-        let pick = make(SurfaceInput::Pick { raw: "", object: &none, kinds: &[], unavailable: false });
+        let pick = make(SurfaceInput::Pick {
+            raw: "",
+            object: &none,
+            kinds: &[],
+            unavailable: false,
+        });
         let names = labels(&pick);
         assert!(names.contains(&"★  sys first") && !names.contains(&"sys last used"));
         assert!(names.contains(&"★  工具  ·  系统资源速览"));
-        let unavailable = SurfaceInput::Pick { raw: "", object: &none, kinds: &[], unavailable: true };
+        let unavailable = SurfaceInput::Pick {
+            raw: "",
+            object: &none,
+            kinds: &[],
+            unavailable: true,
+        };
         assert!(make(unavailable).rows.is_empty());
-        let recovery = plan(&SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: &none, kinds: &[], unavailable: true }),
-            catalog(), [(100, ("用已复制的文字提问…".into(), 37))]);
+        let recovery = plan(
+            &SurfaceQuery::new(SurfaceInput::Pick {
+                raw: "",
+                object: &none,
+                kinds: &[],
+                unavailable: true,
+            }),
+            catalog(),
+            [(100, ("用已复制的文字提问…".into(), 37))],
+        );
         assert!(matches!(recovery.rows.as_slice(), [(_, Target::Extra(37))]));
     }
 
@@ -542,35 +924,73 @@ mod tests {
         let profile = Profile::create();
         let sample = profile.0.join("plugins/whole-files");
         std::fs::create_dir_all(&sample).unwrap();
-        std::fs::write(sample.join("plugin.json"), r#"{
+        std::fs::write(
+            sample.join("plugin.json"),
+            r#"{
             "ApiVersion":1,"Id":"fixture.whole-files","Name":"Files","Version":"1",
             "Actions":[{"Id":"inspect","Title":"Inspect files","Surfaces":["Selection"],
               "Match":[{"Kind":"Files"}],"Run":{"Kind":"Process","Path":"owned-placeholder.exe"}}]
-        }"#).unwrap();
-        std::fs::write(profile.0.join("plugins-enabled.json"),
-            r#"{"fixture.whole-files":true}"#).unwrap();
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profile.0.join("plugins-enabled.json"),
+            r#"{"fixture.whole-files":true}"#,
+        )
+        .unwrap();
         let settings = Settings::default();
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let pins = Pins::default();
         let history = AppHistory::default();
-        let files = HostInput::files(["one.jpg", "folder.jpg", "browsable.zip"]
-            .map(|name| profile.0.join(name)).into()).unwrap();
+        let files = HostInput::files(
+            ["one.jpg", "folder.jpg", "browsable.zip"]
+                .map(|name| profile.0.join(name))
+                .into(),
+        )
+        .unwrap();
         fn query<'a>(files: &'a HostInput, kinds: &'a [ShellItemKind]) -> SurfaceQuery<'a> {
-            SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: files, kinds, unavailable: false })
+            SurfaceQuery::new(SurfaceInput::Pick {
+                raw: "",
+                object: files,
+                kinds,
+                unavailable: false,
+            })
         }
-        let plan_for = |q: &SurfaceQuery<'_>| plan(q,
-            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            std::iter::empty::<(i32, (String, ()))>());
+        let plan_for = |q: &SurfaceQuery<'_>| {
+            plan(
+                q,
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                std::iter::empty::<(i32, (String, ()))>(),
+            )
+        };
 
-        for wrong_count in [&[][..], &[ShellItemKind::File][..], &[ShellItemKind::File; 4][..]] {
+        for wrong_count in [
+            &[][..],
+            &[ShellItemKind::File][..],
+            &[ShellItemKind::File; 4][..],
+        ] {
             let incomplete = query(&files, wrong_count);
             assert!(incomplete.pick_files().is_none());
             assert!(plan_for(&incomplete).rows.is_empty());
         }
-        let kinds = [ShellItemKind::File, ShellItemKind::Folder, ShellItemKind::Unknown];
+        let kinds = [
+            ShellItemKind::File,
+            ShellItemKind::Folder,
+            ShellItemKind::Unknown,
+        ];
         let complete = query(&files, &kinds);
-        assert_eq!(complete.pick_files().and_then(HostInput::as_files), files.as_files());
+        assert_eq!(
+            complete.pick_files().and_then(HostInput::as_files),
+            files.as_files()
+        );
         assert!(plan_for(&complete).rows.iter().any(|(_, row)| matches!(
             row, Target::Registered(hit) if hit.id == "fixture.whole-files/inspect"
                 && hit.input_kind == InputKind::FileList && hit.input.is_empty()
@@ -582,7 +1002,9 @@ mod tests {
         let profile = Profile::create();
         let folder = profile.0.join("plugins/empty");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("plugin.json"), r#"{
+        std::fs::write(
+            folder.join("plugin.json"),
+            r#"{
             "ApiVersion":1,"Id":"fixture.empty","Name":"NoInput fixture","Version":"1",
             "Actions":[
                 {"Id":"process","Title":"Process","Surfaces":["Launcher","Selection"],
@@ -592,8 +1014,14 @@ mod tests {
                  "Match":[{"Kind":"NoInput"}],
                  "Run":{"Kind":"Window","Path":"not-executed.exe"}}
             ]
-        }"#).unwrap();
-        std::fs::write(profile.0.join("plugins-enabled.json"), r#"{"fixture.empty":true}"#).unwrap();
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profile.0.join("plugins-enabled.json"),
+            r#"{"fixture.empty":true}"#,
+        )
+        .unwrap();
         let settings = Settings::default();
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let mut pins = Pins::default();
@@ -601,27 +1029,68 @@ mod tests {
         assert!(pins.toggle(Surface::Selection, "fixture.empty/window"));
         let history = AppHistory::default();
         let none = HostInput::None;
-        let render = |input, proof, fill| plan(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
-            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            (0..fill).map(|i| (0, (format!("safe row {i}"), i))));
-        let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
-        let has = |plan: &Plan<i32>, id: &str| plan.rows.iter().any(|(_, row)| matches!(row,
-            Target::Registered(hit) if hit.id == id));
-        let extra_count = |plan: &Plan<i32>| plan.rows.iter().filter(|(_, row)| matches!(row, Target::Extra(_))).count();
+        let render = |input, proof, fill| {
+            plan(
+                &SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                (0..fill).map(|i| (0, (format!("safe row {i}"), i))),
+            )
+        };
+        let pick = |raw, unavailable| SurfaceInput::Pick {
+            raw,
+            object: &none,
+            kinds: &[],
+            unavailable,
+        };
+        let has = |plan: &Plan<i32>, id: &str| {
+            plan.rows.iter().any(|(_, row)| {
+                matches!(row,
+            Target::Registered(hit) if hit.id == id)
+            })
+        };
+        let extra_count = |plan: &Plan<i32>| {
+            plan.rows
+                .iter()
+                .filter(|(_, row)| matches!(row, Target::Extra(_)))
+                .count()
+        };
         let unproven = render(pick("", false), false, 80);
         let confirmed = render(pick("", false), true, 80);
         for id in ["fixture.empty/process", "fixture.empty/window"] {
-            assert!(!has(&unproven, id), "even a pinned external action needs complete empty proof");
+            assert!(
+                !has(&unproven, id),
+                "even a pinned external action needs complete empty proof"
+            );
             assert!(has(&confirmed, id));
         }
-        assert!(has(&unproven, plugins::PICK_QUICK_WORKBENCH) && has(&confirmed, plugins::PICK_QUICK_WORKBENCH));
+        assert!(
+            has(&unproven, plugins::PICK_QUICK_WORKBENCH)
+                && has(&confirmed, plugins::PICK_QUICK_WORKBENCH)
+        );
         assert_eq!(unproven.rows.len(), 80);
         assert_eq!(confirmed.rows.len(), 80);
         assert_eq!(extra_count(&unproven), extra_count(&confirmed) + 2);
         assert!(render(pick("", true), true, 0).rows.is_empty());
-        assert!(has(&render(pick("fixture text", false), false, 0), "fixture.empty/process"));
-        let home = render(SurfaceInput::Home { raw: ">", object: &none }, false, 0);
+        assert!(has(
+            &render(pick("fixture text", false), false, 0),
+            "fixture.empty/process"
+        ));
+        let home = render(
+            SurfaceInput::Home {
+                raw: ">",
+                object: &none,
+            },
+            false,
+            0,
+        );
         assert!(has(&home, "fixture.empty/process") && has(&home, "fixture.empty/window"));
     }
 
@@ -640,19 +1109,38 @@ mod tests {
         assert!(pins.toggle(Surface::Selection, "core/panel/process-output"));
         let none = HostInput::None;
         let receipts = |input, proof| {
-            let plan = plan::<()>(&SurfaceQuery::new(input).with_confirmed_pick_empty(proof), Catalog {
-                registry: &registry, pins: &pins, apps: &[], history: &history, settings: &settings,
-                terminal_quick_output: Some(4), terminal_pick_translation: Some(5),
-            }, []);
-            plan.rows.into_iter().filter_map(|(label, target)| match target {
-                Target::Registered(hit) if hit.id == "core/panel/process-output" => match hit.run {
-                    Run::ReopenProcessOutput { receipt } => Some((label, receipt)),
-                    _ => panic!("unexpected output action"),
+            let plan = plan::<()>(
+                &SurfaceQuery::new(input).with_confirmed_pick_empty(proof),
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: Some(4),
+                    terminal_pick_translation: Some(5),
                 },
-                _ => None,
-            }).collect::<Vec<_>>()
+                [],
+            );
+            plan.rows
+                .into_iter()
+                .filter_map(|(label, target)| match target {
+                    Target::Registered(hit) if hit.id == "core/panel/process-output" => {
+                        match hit.run {
+                            Run::ReopenProcessOutput { receipt } => Some((label, receipt)),
+                            _ => panic!("unexpected output action"),
+                        }
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
-        let pick = |raw, unavailable| SurfaceInput::Pick { raw, object: &none, kinds: &[], unavailable };
+        let pick = |raw, unavailable| SurfaceInput::Pick {
+            raw,
+            object: &none,
+            kinds: &[],
+            unavailable,
+        };
         let confirmed = receipts(pick("", false), true);
         assert_eq!(confirmed.len(), 1);
         assert!(confirmed[0].0.ends_with("重开上次输出（翻译）"));
@@ -663,7 +1151,14 @@ mod tests {
         assert_eq!(unconfirmed[0].1, Some(Quick(4)));
         assert!(receipts(pick("", true), true).is_empty());
         assert!(receipts(pick("合成文字", false), true).is_empty());
-        assert!(receipts(SurfaceInput::Home { raw: "", object: &none }, true).is_empty());
+        assert!(receipts(
+            SurfaceInput::Home {
+                raw: "",
+                object: &none
+            },
+            true
+        )
+        .is_empty());
     }
 
     #[test]
@@ -672,12 +1167,16 @@ mod tests {
         let profile = Profile::create();
         let bundle = profile.0.join("plugins/whole-recency");
         std::fs::create_dir_all(&bundle).unwrap();
-        let mut actions: Vec<_> = (0..14).map(|i| serde_json::json!({
-            "Id":format!("file-{i:02}"), "Title":format!("Fixture action {i:02}"),
-            "Surfaces":["Launcher", "Selection"],
-            "Match":[{"Kind":"Files"}, {"Kind":"Keyword","Value":"dual"}],
-            "Run":{"Kind":"Process","Path":"not-executed.exe"}
-        })).collect();
+        let mut actions: Vec<_> = (0..14)
+            .map(|i| {
+                serde_json::json!({
+                    "Id":format!("file-{i:02}"), "Title":format!("Fixture action {i:02}"),
+                    "Surfaces":["Launcher", "Selection"],
+                    "Match":[{"Kind":"Files"}, {"Kind":"Keyword","Value":"dual"}],
+                    "Run":{"Kind":"Process","Path":"not-executed.exe"}
+                })
+            })
+            .collect();
         actions.push(serde_json::json!({
             "Id":"image","Title":"Fixture image only","Surfaces":["Launcher", "Selection"],
             "Match":[{"Kind":"Image"}], "Run":{"Kind":"Process","Path":"not-executed.exe"}
@@ -685,19 +1184,36 @@ mod tests {
         std::fs::write(bundle.join("plugin.json"), serde_json::json!({
             "ApiVersion":1,"Id":PACKAGE,"Name":"Typed process fixture","Version":"1","Actions":actions
         }).to_string()).unwrap();
-        std::fs::write(profile.0.join("plugins-enabled.json"), serde_json::json!({(PACKAGE):true}).to_string()).unwrap();
+        std::fs::write(
+            profile.0.join("plugins-enabled.json"),
+            serde_json::json!({(PACKAGE):true}).to_string(),
+        )
+        .unwrap();
         let settings = Settings::default();
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let pins = Pins::default();
-        let files = HostInput::files(["one.jpg","directory.txt"].map(|n| profile.0.join(n)).into()).unwrap();
+        let files = HostInput::files(
+            ["one.jpg", "directory.txt"]
+                .map(|n| profile.0.join(n))
+                .into(),
+        )
+        .unwrap();
         let kinds = [ShellItemKind::File, ShellItemKind::Folder];
         let home = registry.query_input(Surface::Launcher, &files, false);
         let pick = registry.query_pick(&files, &kinds);
         let mut history = AppHistory::default();
         for i in 0..14 {
             let id = format!("{PACKAGE}/file-{i:02}");
-            let home_key = home.iter().find(|hit| hit.id == id).and_then(launcher_history::file_process_key).unwrap();
-            let pick_key = pick.iter().find(|hit| hit.id == id).and_then(launcher_history::file_process_key).unwrap();
+            let home_key = home
+                .iter()
+                .find(|hit| hit.id == id)
+                .and_then(launcher_history::file_process_key)
+                .unwrap();
+            let pick_key = pick
+                .iter()
+                .find(|hit| hit.id == id)
+                .and_then(launcher_history::file_process_key)
+                .unwrap();
             assert_eq!(home_key, pick_key);
             assert!(history.complete_action(Some(home_key), true));
         }
@@ -708,34 +1224,77 @@ mod tests {
         let serialized = history.json().unwrap();
         assert!(!serialized.contains("directory.txt") && !serialized.contains("one.jpg"));
         let history = AppHistory::read(serialized.as_bytes()).unwrap();
-        let plan_for = |input| plan(&SurfaceQuery::new(input),
-            Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            std::iter::empty::<(i32, (String, ()))>());
+        let plan_for = |input| {
+            plan(
+                &SurfaceQuery::new(input),
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &[],
+                    history: &history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                std::iter::empty::<(i32, (String, ()))>(),
+            )
+        };
         let id = |p: &Plan<()>, row: usize| -> String {
-            let Target::Registered(hit) = &p.rows[row].1 else { panic!("fixture row was not registered") };
+            let Target::Registered(hit) = &p.rows[row].1 else {
+                panic!("fixture row was not registered")
+            };
             hit.id.clone()
         };
 
-        let home = plan_for(SurfaceInput::Home { raw: "", object: &files });
+        let home = plan_for(SurfaceInput::Home {
+            raw: "",
+            object: &files,
+        });
         assert_eq!(home.rows.len(), 12);
         assert_eq!(id(&home, 0), format!("{PACKAGE}/file-13"));
         assert_eq!(id(&home, 10), format!("{PACKAGE}/file-03"));
         assert_eq!(home.default_row, 11);
         assert_eq!(id(&home, home.default_row), "core/object/files");
-        let narrowed = plan_for(SurfaceInput::Home { raw: "action 04", object: &files });
+        let narrowed = plan_for(SurfaceInput::Home {
+            raw: "action 04",
+            object: &files,
+        });
         assert_eq!(narrowed.rows.len(), 1);
         assert_eq!(id(&narrowed, 0), format!("{PACKAGE}/file-04"));
-        let pick = plan_for(SurfaceInput::Pick { raw: "", object: &files, kinds: &kinds, unavailable: false });
+        let pick = plan_for(SurfaceInput::Pick {
+            raw: "",
+            object: &files,
+            kinds: &kinds,
+            unavailable: false,
+        });
         assert_eq!(id(&pick, 0), format!("{PACKAGE}/file-13"));
         assert_eq!(id(&pick, pick.default_row), "core/object/files");
-        assert!(!pick.rows.iter().any(|(_, row)| matches!(row, Target::Registered(hit) if hit.id.ends_with("/image"))));
-        assert!(plan_for(SurfaceInput::Pick { raw: "", object: &files, kinds: &kinds[..1], unavailable: false }).rows.is_empty());
+        assert!(!pick
+            .rows
+            .iter()
+            .any(|(_, row)| matches!(row, Target::Registered(hit) if hit.id.ends_with("/image"))));
+        assert!(plan_for(SurfaceInput::Pick {
+            raw: "",
+            object: &files,
+            kinds: &kinds[..1],
+            unavailable: false
+        })
+        .rows
+        .is_empty());
         let empty = HostInput::None;
-        let text = plan_for(SurfaceInput::Home { raw: "dual a fixture", object: &empty });
+        let text = plan_for(SurfaceInput::Home {
+            raw: "dual a fixture",
+            object: &empty,
+        });
         assert_eq!(id(&text, 0), format!("{PACKAGE}/file-01"));
-        assert!(registry.query_launcher_input(&HostInput::text("dual a fixture").unwrap(), false, "dual a fixture")
-            .iter().all(|hit| launcher_history::file_process_key(hit).is_none()));
+        assert!(registry
+            .query_launcher_input(
+                &HostInput::text("dual a fixture").unwrap(),
+                false,
+                "dual a fixture"
+            )
+            .iter()
+            .all(|hit| launcher_history::file_process_key(hit).is_none()));
     }
 
     #[test]
@@ -744,52 +1303,104 @@ mod tests {
         let settings = Settings::default();
         let registry = Registry::load(&settings, &profile.0, &profile.0);
         let pins = Pins::default();
-        let input = HostInput::files(["one.jpg", "second.txt"].map(|n| profile.0.join(n)).into()).unwrap();
+        let input =
+            HostInput::files(["one.jpg", "second.txt"].map(|n| profile.0.join(n)).into()).unwrap();
         let mut history = AppHistory::default();
         let group = launcher_history::FILE_COPY_HISTORY;
         for (id, success) in [
-            (plugins::COPY_FILE_NAMES, true), (plugins::COPY_FILE_PATHS, true),
-            (plugins::COPY_FILE_STEMS, true), (plugins::COPY_FILE_NAMES, false),
+            (plugins::COPY_FILE_NAMES, true),
+            (plugins::COPY_FILE_PATHS, true),
+            (plugins::COPY_FILE_STEMS, true),
+            (plugins::COPY_FILE_NAMES, false),
         ] {
-            assert_eq!(history.complete_action(Some((group.into(), id.into())), success), success);
+            assert_eq!(
+                history.complete_action(Some((group.into(), id.into())), success),
+                success
+            );
         }
         let serialized = history.json().unwrap();
         assert!(!serialized.contains("one.jpg"));
         let reloaded = AppHistory::read(serialized.as_bytes()).unwrap();
         let mixed = [ShellItemKind::File, ShellItemKind::Folder];
         let file_pair = [ShellItemKind::File; 2];
-        let plan_for = |surface, history: &AppHistory| plan(&SurfaceQuery::new(surface),
-            Catalog { registry: &registry, pins: &pins, apps: &[], history,
-                settings: &settings, terminal_quick_output: None, terminal_pick_translation: None },
-            std::iter::empty::<(i32, (String, ()))>());
-        let ids = |p: Plan<()>| p.rows.into_iter().filter_map(|(_, row)| match row {
-            Target::Registered(hit) => Some(hit.id),
-            _ => None,
-        }).collect::<Vec<_>>();
+        let plan_for = |surface, history: &AppHistory| {
+            plan(
+                &SurfaceQuery::new(surface),
+                Catalog {
+                    registry: &registry,
+                    pins: &pins,
+                    apps: &[],
+                    history,
+                    settings: &settings,
+                    terminal_quick_output: None,
+                    terminal_pick_translation: None,
+                },
+                std::iter::empty::<(i32, (String, ()))>(),
+            )
+        };
+        let ids = |p: Plan<()>| {
+            p.rows
+                .into_iter()
+                .filter_map(|(_, row)| match row {
+                    Target::Registered(hit) => Some(hit.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         for history in [&history, &reloaded] {
-            let home = |raw| SurfaceInput::Home { raw, object: &input };
-            let pick = |kinds| SurfaceInput::Pick { raw: "", object: &input, kinds, unavailable: false };
+            let home = |raw| SurfaceInput::Home {
+                raw,
+                object: &input,
+            };
+            let pick = |kinds| SurfaceInput::Pick {
+                raw: "",
+                object: &input,
+                kinds,
+                unavailable: false,
+            };
             let home_plan = plan_for(home(""), history);
             let home_default = home_plan.default_row;
             let home_ids = ids(home_plan);
             let home_without_recency = ids(plan_for(home(""), &AppHistory::default()));
             assert_eq!(home_ids[home_default], home_without_recency[0]);
-            assert_eq!(&home_ids[..2], &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert_eq!(
+                &home_ids[..2],
+                &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]
+            );
             assert!(!home_ids.iter().any(|id| id == plugins::COPY_FILE_STEMS));
-            assert_eq!(ids(plan_for(home("文件名"), history)), [plugins::COPY_FILE_NAMES]);
+            assert_eq!(
+                ids(plan_for(home("文件名"), history)),
+                [plugins::COPY_FILE_NAMES]
+            );
             assert!(ids(plan_for(home("无匹配项"), history)).is_empty());
             let mixed_ids = ids(plan_for(pick(&mixed), history));
-            assert_eq!(&mixed_ids[..2], &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert_eq!(
+                &mixed_ids[..2],
+                &[plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]
+            );
             assert!(!mixed_ids.iter().any(|id| id == plugins::COPY_FILE_STEMS));
             let files_plan = plan_for(pick(&file_pair), history);
             let file_default = files_plan.default_row;
             let files = ids(files_plan);
-            assert_eq!(&files[..3], &[plugins::COPY_FILE_STEMS, plugins::COPY_FILE_PATHS, plugins::COPY_FILE_NAMES]);
+            assert_eq!(
+                &files[..3],
+                &[
+                    plugins::COPY_FILE_STEMS,
+                    plugins::COPY_FILE_PATHS,
+                    plugins::COPY_FILE_NAMES
+                ]
+            );
             assert!(ids(plan_for(pick(&file_pair[..1]), history)).is_empty());
             let baseline = ids(plan_for(pick(&file_pair), &AppHistory::default()));
             assert_eq!(files[file_default], baseline[0]);
-            assert_eq!(&files[3..], baseline.iter().filter(|id|
-                !launcher_history::valid_file_copy_id(id)).cloned().collect::<Vec<_>>());
+            assert_eq!(
+                &files[3..],
+                baseline
+                    .iter()
+                    .filter(|id| !launcher_history::valid_file_copy_id(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -801,21 +1412,49 @@ mod tests {
         let pins = Pins::default();
         let history = AppHistory::default();
         let files = HostInput::files(vec![profile.0.join("owned.txt")]).unwrap();
-        let catalog = || Catalog { registry: &registry, pins: &pins, apps: &[], history: &history,
-            settings: &settings, terminal_quick_output: None, terminal_pick_translation: None };
-        let q = SurfaceQuery::new(SurfaceInput::Home { raw: "no-action-matches-this", object: &files });
+        let catalog = || Catalog {
+            registry: &registry,
+            pins: &pins,
+            apps: &[],
+            history: &history,
+            settings: &settings,
+            terminal_quick_output: None,
+            terminal_pick_translation: None,
+        };
+        let q = SurfaceQuery::new(SurfaceInput::Home {
+            raw: "no-action-matches-this",
+            object: &files,
+        });
         let empty = plan(&q, catalog(), Vec::<(i32, (String, ()))>::new());
         assert!(empty.filtered_out && empty.rows.is_empty() && !empty.blank_home);
-        let q = SurfaceQuery::new(SurfaceInput::Home { raw: "", object: &files });
+        let q = SurfaceQuery::new(SurfaceInput::Home {
+            raw: "",
+            object: &files,
+        });
         let p = plan(&q, catalog(), (0usize..85).map(|n| (2, (n.to_string(), n))));
         assert_eq!(p.rows.len(), 12);
         assert!(!p.filtered_out && !p.blank_home);
-        let pick = SurfaceQuery::new(SurfaceInput::Pick { raw: "", object: &files,
-            kinds: &[ShellItemKind::File], unavailable: false });
+        let pick = SurfaceQuery::new(SurfaceInput::Pick {
+            raw: "",
+            object: &files,
+            kinds: &[ShellItemKind::File],
+            unavailable: false,
+        });
         assert!(pick.pick_files() == Some(&files));
-        let p = plan(&pick, catalog(), (0usize..85).map(|n| (2, (n.to_string(), n))));
+        let p = plan(
+            &pick,
+            catalog(),
+            (0usize..85).map(|n| (2, (n.to_string(), n))),
+        );
         assert_eq!(p.rows.len(), 80);
-        let specials: Vec<_> = p.rows.into_iter().filter_map(|(_, row)| match row { Target::Extra(n) => Some(n), _ => None }).collect();
+        let specials: Vec<_> = p
+            .rows
+            .into_iter()
+            .filter_map(|(_, row)| match row {
+                Target::Extra(n) => Some(n),
+                _ => None,
+            })
+            .collect();
         assert_eq!(specials, (0..specials.len()).collect::<Vec<_>>());
     }
 }

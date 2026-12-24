@@ -24,11 +24,11 @@ use windows::{
         UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH},
     },
 };
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::{
     Shell::ExtractIconExW,
     WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON, WM_APP},
 };
-use windows_sys::Win32::Foundation::HWND;
 
 pub const ICONS_READY: u32 = WM_APP + 23;
 pub const CACHE_LIMIT: usize = 64;
@@ -59,7 +59,10 @@ struct Lru<T> {
 
 impl<T> Default for Lru<T> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), clock: 0 }
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
     }
 }
 
@@ -69,19 +72,31 @@ impl<T> Lru<T> {
     }
 
     fn touch(&mut self, path: &Path) -> bool {
-        let Some((_, last)) = self.entries.get_mut(path) else { return false };
+        let Some((_, last)) = self.entries.get_mut(path) else {
+            return false;
+        };
         self.clock = self.clock.saturating_add(1);
         *last = self.clock;
         true
     }
 
     fn insert(
-        &mut self, path: PathBuf, value: T, limit: usize, protected: impl Fn(&Path) -> bool,
+        &mut self,
+        path: PathBuf,
+        value: T,
+        limit: usize,
+        protected: impl Fn(&Path) -> bool,
     ) -> bool {
         if self.entries.len() >= limit && !self.entries.contains_key(&path) {
-            let victim = self.entries.iter().filter(|(path, _)| !protected(path))
-                .min_by_key(|(_, (_, last))| *last).map(|(path, _)| path.clone());
-            let Some(victim) = victim else { return false; };
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(path, _)| !protected(path))
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(path, _)| path.clone());
+            let Some(victim) = victim else {
+                return false;
+            };
             // Dropping a positive entry also releases its owned HICON.
             self.entries.remove(&victim);
         }
@@ -109,11 +124,16 @@ impl Work {
         }
         let notify = self.done.is_empty();
         if self.done.len() >= CACHE_LIMIT {
-            let victim = self.done.iter().enumerate()
+            let victim = self
+                .done
+                .iter()
+                .enumerate()
                 .filter(|(_, (path, _))| !self.wanted.contains(path))
                 .min_by_key(|(_, (_, icon))| icon.is_some())
                 .map(|(index, _)| index);
-            let Some(victim) = victim else { return false; };
+            let Some(victim) = victim else {
+                return false;
+            };
             self.done.remove(victim);
         }
         self.done.push((path, icon));
@@ -171,7 +191,8 @@ impl IconCache {
     }
 
     fn request_at<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>, now: Instant) {
-        let retry_due = |failed: &Instant| now.saturating_duration_since(*failed) >= MISS_RETRY_AFTER;
+        let retry_due =
+            |failed: &Instant| now.saturating_duration_since(*failed) >= MISS_RETRY_AFTER;
         let mut seen = HashSet::new();
         let mut next = Vec::new();
         for path in paths.into_iter().take(CACHE_LIMIT * 2) {
@@ -184,8 +205,13 @@ impl IconCache {
         }
         // A reopened launcher or a repeated query can have exactly the same
         // viewport. Only reconsider its cached misses when the cooldown expires.
-        if next.iter().copied().eq(self.desired.iter().map(PathBuf::as_path))
-            && !next.iter().any(|path| self.misses.get(path).is_some_and(retry_due))
+        if next
+            .iter()
+            .copied()
+            .eq(self.desired.iter().map(PathBuf::as_path))
+            && !next
+                .iter()
+                .any(|path| self.misses.get(path).is_some_and(retry_due))
         {
             return;
         }
@@ -233,15 +259,20 @@ impl IconCache {
     /// Handle ICONS_READY in the normal GUI event loop, then redraw if true.
     pub fn collect(&mut self) -> bool {
         let done = std::mem::take(&mut self.inbox.lock().done);
-        if done.is_empty() { return false; }
+        if done.is_empty() {
+            return false;
+        }
         let wanted: HashSet<_> = self.desired.iter().map(PathBuf::as_path).collect();
         let mut changed = false;
         for (path, icon) in done {
             if let Some(icon) = icon {
                 self.misses.entries.remove(&path);
-                changed |= self.icons.insert(path, icon, CACHE_LIMIT, |p| wanted.contains(p));
+                changed |= self
+                    .icons
+                    .insert(path, icon, CACHE_LIMIT, |p| wanted.contains(p));
             } else if self.icons.get(&path).is_none() {
-                self.misses.insert(path, Instant::now(), MISS_LIMIT, |_| false);
+                self.misses
+                    .insert(path, Instant::now(), MISS_LIMIT, |_| false);
             }
         }
         changed
@@ -274,10 +305,16 @@ pub fn create_scroll_fixture(root: &Path, count: usize) -> Option<Vec<PathBuf>> 
     let resource = root.join("fixture.ico");
     // One 32x32 32-bit image and its 1-bit mask, no external binary or shell command.
     let mut ico = vec![0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0];
-    for n in [4264u32, 22, 40, 32, 64] { ico.extend(n.to_le_bytes()); }
+    for n in [4264u32, 22, 40, 32, 64] {
+        ico.extend(n.to_le_bytes());
+    }
     ico.extend([1, 0, 32, 0]);
-    for n in [0u32, 4096, 0, 0, 0, 0] { ico.extend(n.to_le_bytes()); }
-    for _ in 0..1024 { ico.extend([0x60, 0xa0, 0xff, 0xff]); }
+    for n in [0u32, 4096, 0, 0, 0, 0] {
+        ico.extend(n.to_le_bytes());
+    }
+    for _ in 0..1024 {
+        ico.extend([0x60, 0xa0, 0xff, 0xff]);
+    }
     ico.extend([0; 128]);
     fs::write(&resource, ico).ok()?;
     let source = native::wide_os(resource.as_os_str()).ok()?;
@@ -285,20 +322,26 @@ pub fn create_scroll_fixture(root: &Path, count: usize) -> Option<Vec<PathBuf>> 
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
         struct Guard;
         impl Drop for Guard {
-            fn drop(&mut self) { unsafe { CoUninitialize(); } }
+            fn drop(&mut self) {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
         }
         let _guard = Guard;
-        (0..count).map(|i| {
-            let path = root.join(format!("fixture-{i:03}.lnk"));
-            let name = native::wide_os(path.as_os_str()).ok()?;
-            let link: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            link.SetPath(PCWSTR(source.as_ptr())).ok()?;
-            link.SetIconLocation(PCWSTR(source.as_ptr()), 0).ok()?;
-            let file: IPersistFile = link.cast().ok()?;
-            file.Save(PCWSTR(name.as_ptr()), false).ok()?;
-            Some(path)
-        }).collect()
+        (0..count)
+            .map(|i| {
+                let path = root.join(format!("fixture-{i:03}.lnk"));
+                let name = native::wide_os(path.as_os_str()).ok()?;
+                let link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                link.SetPath(PCWSTR(source.as_ptr())).ok()?;
+                link.SetIconLocation(PCWSTR(source.as_ptr()), 0).ok()?;
+                let file: IPersistFile = link.cast().ok()?;
+                file.Save(PCWSTR(name.as_ptr()), false).ok()?;
+                Some(path)
+            })
+            .collect()
     }
 }
 
@@ -319,7 +362,8 @@ fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
     let roots: Vec<PathBuf> = if let Some(root) = fixture_root {
         vec![root]
     } else {
-        ["APPDATA", "PROGRAMDATA"].into_iter()
+        ["APPDATA", "PROGRAMDATA"]
+            .into_iter()
             .filter_map(|name| std::env::var_os(name))
             .map(|root| PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"))
             .collect()
@@ -335,7 +379,10 @@ fn worker(inbox: Arc<Inbox>, notify: usize, fixture_root: Option<PathBuf>) {
                     work.working = Some(path.clone());
                     break path;
                 }
-                work = inbox.available.wait(work).unwrap_or_else(|p| p.into_inner());
+                work = inbox
+                    .available
+                    .wait(work)
+                    .unwrap_or_else(|p| p.into_inner());
             }
         };
         let icon = extract_link(&path, &roots);
@@ -362,7 +409,9 @@ fn extension_is(path: &Path, expected: &str) -> bool {
 
 fn disk_letter(path: &Path) -> Option<u8> {
     let mut parts = path.components();
-    let Component::Prefix(prefix) = parts.next()? else { return None };
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
         return None;
     };
@@ -370,8 +419,10 @@ fn disk_letter(path: &Path) -> Option<u8> {
         return None;
     }
     parts
-        .all(|part| matches!(part, Component::Normal(s)
-            if !s.encode_wide().any(|c| c == b':' as u16 || c == 0)))
+        .all(|part| {
+            matches!(part, Component::Normal(s)
+            if !s.encode_wide().any(|c| c == b':' as u16 || c == 0))
+        })
         .then_some(drive)
 }
 
@@ -456,7 +507,8 @@ fn extract_link(path: &Path, roots: &[PathBuf]) -> Option<Icon> {
             }
         }
         buf.fill(0);
-        link.GetPath(&mut buf, null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        link.GetPath(&mut buf, null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
         link_path(&buf).and_then(|p| extract_resource(&p, 0))
     }
 }
@@ -473,7 +525,11 @@ fn extract_resource(path: &Path, index: i32) -> Option<Icon> {
     let mut handle = null_mut();
     let count = unsafe { ExtractIconExW(path.as_ptr(), index, &mut handle, null_mut(), 1) };
     let owned = (!handle.is_null()).then(|| Icon(handle as usize));
-    if count == 1 { owned } else { None }
+    if count == 1 {
+        owned
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -507,7 +563,10 @@ mod tests {
         // Search "vs", then clear the query while the VSC extraction is in flight.
         cache.request([visual_studio.as_path(), vsc.as_path()]);
         cache.request(std::iter::empty::<&Path>());
-        assert!(cache.inbox.lock().publish(vsc.clone(), Some(Icon(h as usize))));
+        assert!(cache
+            .inbox
+            .lock()
+            .publish(vsc.clone(), Some(Icon(h as usize))));
 
         // A narrow query must reuse the still-pending completed icon.
         cache.request([vsc.as_path()]);
@@ -540,7 +599,9 @@ mod tests {
     fn current_completion_survives_an_older_full_mailbox() {
         let app = PathBuf::from("Visual Studio Code.lnk");
         let other = PathBuf::from("Visual Studio.lnk");
-        let old: Vec<_> = (1..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
+        let old: Vec<_> = (1..CACHE_LIMIT)
+            .map(|i| PathBuf::from(format!("Old{i}.lnk")))
+            .collect();
         let mut cache = IconCache::new(null_mut());
         cache.worker_started = true;
         cache.request(std::iter::once(app.as_path()).chain(old.iter().map(PathBuf::as_path)));
@@ -576,7 +637,9 @@ mod tests {
     fn late_positive_batch_does_not_evict_the_narrowed_query_icon() {
         let app = PathBuf::from("Visual Studio Code.lnk");
         let other = PathBuf::from("Visual Studio.lnk");
-        let old: Vec<_> = (0..CACHE_LIMIT).map(|i| PathBuf::from(format!("Old{i}.lnk"))).collect();
+        let old: Vec<_> = (0..CACHE_LIMIT)
+            .map(|i| PathBuf::from(format!("Old{i}.lnk")))
+            .collect();
         let mut cache = IconCache::new(null_mut());
         cache.worker_started = true;
         cache.request([app.as_path()]);
@@ -612,19 +675,25 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 cache.collect();
-                if condition(cache) { return; }
+                if condition(cache) {
+                    return;
+                }
                 assert!(Instant::now() < deadline, "icon test worker timed out");
                 thread::sleep(Duration::from_millis(5));
             }
         }
 
         let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("qd-icon-retry-{}-{id}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(root.clone());
         let healthy = root.join("healthy");
@@ -638,7 +707,9 @@ mod tests {
         let mut cache = IconCache::for_fixture(null_mut(), &root);
         let paths = [bad.as_path(), good.as_path()];
         cache.request(paths);
-        wait_for(&mut cache, |cache| cache.misses.get(&bad).is_some() && cache.get(&good).is_some());
+        wait_for(&mut cache, |cache| {
+            cache.misses.get(&bad).is_some() && cache.get(&good).is_some()
+        });
         assert!(cache.get(&bad).is_none());
         let failed = *cache.misses.get(&bad).unwrap();
         let icon = cache.get(&good);

@@ -4,18 +4,26 @@ pub(crate) fn selected(settings: &Settings) -> bool {
     settings.auto_translate
         && settings.pick_translation_engine() == PickTranslationEngine::OfflineMachine
         && matches!(
-            settings.target_language.trim().to_ascii_lowercase().as_str(),
+            settings
+                .target_language
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
             "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh_hans"
         )
 }
 
 pub(crate) fn supports_source(text: &str) -> bool {
     let text = text.trim();
-    if text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
         return false;
     }
-    if !text.chars().all(|c| !c.is_alphabetic() || c.is_ascii_alphabetic()
-        || matches!(c as u32, 0xc0..=0x24f))
+    if !text
+        .chars()
+        .all(|c| !c.is_alphabetic() || c.is_ascii_alphabetic() || matches!(c as u32, 0xc0..=0x24f))
     {
         return false;
     }
@@ -23,13 +31,14 @@ pub(crate) fn supports_source(text: &str) -> bool {
     if text.bytes().all(|c| c.is_ascii_alphabetic()) {
         // Individual words and abbreviations often don't give the detector
         // enough evidence. Keep the panel's existing short-term rules.
-        return !language.is_some_and(|info| info.is_reliable() && info.lang() != whatlang::Lang::Eng);
+        return !language
+            .is_some_and(|info| info.is_reliable() && info.lang() != whatlang::Lang::Eng);
     }
     language.is_some_and(|info| info.lang() == whatlang::Lang::Eng)
 }
 
 #[cfg(windows)]
-pub(crate) use worker::{Pack, translate};
+pub(crate) use worker::{translate, Pack};
 
 #[cfg(windows)]
 mod worker {
@@ -53,23 +62,38 @@ mod worker {
         }
 
         pub(crate) fn available(&self) -> bool {
-            ["python.exe", "python313._pth", "model/model.bin", "model/sentencepiece.model"]
-                .iter().all(|path| self.0.join(path).is_file())
+            [
+                "python.exe",
+                "python313._pth",
+                "model/model.bin",
+                "model/sentencepiece.model",
+            ]
+            .iter()
+            .all(|path| self.0.join(path).is_file())
         }
     }
 
     pub(crate) fn translate(pack: &Pack, text: &str, current: impl Fn() -> bool) -> Option<String> {
-        if !current() { return None; }
+        if !current() {
+            return None;
+        }
         let mut child = Command::new(pack.0.join("python.exe"))
             .current_dir(&pack.0)
-            .args(["-I", "-S", "-B", "-c", include_str!("offline_translation.py")])
+            .args([
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                include_str!("offline_translation.py"),
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .env_clear()
             .envs(std::env::var_os("SystemRoot").map(|value| ("SystemRoot", value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn().ok()?;
+            .spawn()
+            .ok()?;
 
         let mut stdin = child.stdin.take().expect("piped translation stdin");
         let stdout = child.stdout.take().expect("piped translation stdout");
@@ -82,7 +106,9 @@ mod worker {
                 Ok::<_, std::io::Error>(bytes)
             });
             let completed = loop {
-                if !current() || Instant::now() >= deadline { break false; }
+                if !current() || Instant::now() >= deadline {
+                    break false;
+                }
                 match child.try_wait() {
                     Ok(Some(status)) => break status.success(),
                     Err(_) => break false,
@@ -97,12 +123,17 @@ mod worker {
             writer.join().ok()?.ok()?;
             reader.join().ok()?.ok()
         })?;
-        if reply.len() as u64 > MAX_REPLY { return None; }
+        if reply.len() as u64 > MAX_REPLY {
+            return None;
+        }
         let reply = String::from_utf8(reply).ok()?;
         // The model can return a brand name or acronym unchanged. Show a
         // translation only when it actually contains Chinese text.
-        (reply.chars().any(|c| matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x323af))
-            && current()).then_some(reply)
+        (reply
+            .chars()
+            .any(|c| matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x323af))
+            && current())
+        .then_some(reply)
     }
 }
 
@@ -127,10 +158,20 @@ mod tests {
 
     #[test]
     fn offline_panel_keeps_english_and_excludes_other_scripts_and_prose() {
-        for text in ["translation", "CPU", "The quick brown fox jumps over the lazy dog."] {
+        for text in [
+            "translation",
+            "CPU",
+            "The quick brown fox jumps over the lazy dog.",
+        ] {
             assert!(supports_source(text), "{text}");
         }
-        for text in ["已经是中文", "日本語の例です", "This is 中文", "Le renard brun et rapide saute par-dessus le chien paresseux.", "hello\0world"] {
+        for text in [
+            "已经是中文",
+            "日本語の例です",
+            "This is 中文",
+            "Le renard brun et rapide saute par-dessus le chien paresseux.",
+            "hello\0world",
+        ] {
             assert!(!supports_source(text), "{text}");
         }
     }

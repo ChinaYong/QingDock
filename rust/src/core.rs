@@ -31,20 +31,27 @@ pub(crate) struct HostProvider {
 impl HostProvider {
     pub(crate) fn validate(&self) -> Res<()> {
         let provider = &self.provider;
-        if provider.id.trim().is_empty() || provider.id.len() > 128 || provider.id.chars().any(char::is_control) {
+        if provider.id.trim().is_empty()
+            || provider.id.len() > 128
+            || provider.id.chars().any(char::is_control)
+        {
             return Err("连接 ID 必须是 1–128 字节的名称。".into());
         }
-        if provider.url.len() > 4096 || provider.url.contains('\\')
-            || provider.url.chars().any(|c| c.is_control() || c.is_whitespace())
+        if provider.url.len() > 4096
+            || provider.url.contains('\\')
+            || provider
+                .url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
             || !provider.endpoint().is_ok_and(|url| url.query().is_none())
             || provider.model.len() > 1024
             || provider.model.chars().any(char::is_control)
         {
             return Err("请填写无查询参数的 HTTPS 或本机 HTTP 推理地址，以及有效模型名。".into());
         }
-        if provider.token_env.as_ref().is_some_and(|name|
-            name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-        {
+        if provider.token_env.as_ref().is_some_and(|name| {
+            name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }) {
             return Err("密钥环境变量只接受字母、数字和下划线。".into());
         }
         Ok(())
@@ -75,8 +82,12 @@ impl Provider {
     /// Shared minimum configuration gate for the native file-body toggle.
     /// One invocation still needs the real source, read, and Send witnesses.
     pub(crate) fn accepts_file_body_dispatch(&self) -> bool {
-        self.url.len() <= 4096 && !self.url.contains('\\')
-            && !self.url.chars().any(|c| c.is_control() || c.is_whitespace())
+        self.url.len() <= 4096
+            && !self.url.contains('\\')
+            && !self
+                .url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
             && self.endpoint().is_ok_and(|url| url.query().is_none())
     }
 
@@ -87,7 +98,9 @@ impl Provider {
 /// A separately opted-in wire profile, not consent to send any input.
 /// The first production-facing contract accepts normalized PNG only.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) enum VisionMode { OpenAiChatPng }
+pub(crate) enum VisionMode {
+    OpenAiChatPng,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -101,15 +114,26 @@ pub(crate) struct VisionConnection {
 impl VisionConnection {
     pub(crate) fn for_provider(provider: &Provider) -> Res<Self> {
         let endpoint = provider.endpoint()?;
-        if provider.id.is_empty() || provider.id.len() > 128 || provider.url.len() > 4096
-            || provider.model.len() > 1024 || provider.model.contains('\0') || provider.url.contains('\\')
-            || provider.url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        if provider.id.is_empty()
+            || provider.id.len() > 128
+            || provider.url.len() > 4096
+            || provider.model.len() > 1024
+            || provider.model.contains('\0')
+            || provider.url.contains('\\')
+            || provider
+                .url
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
             || endpoint.query().is_some()
         {
             return Err("图片输入需要有效的模型连接，地址不能带查询参数。".into());
         }
-        Ok(Self { provider_id: provider.id.clone(), endpoint: provider.url.clone(), model: provider.model.clone(),
-            mode: VisionMode::OpenAiChatPng })
+        Ok(Self {
+            provider_id: provider.id.clone(),
+            endpoint: provider.url.clone(),
+            model: provider.model.clone(),
+            mode: VisionMode::OpenAiChatPng,
+        })
     }
 
     pub(crate) fn matches_provider(&self, provider: &Provider) -> bool {
@@ -126,9 +150,15 @@ pub(crate) struct VisionTarget {
 }
 
 impl VisionTarget {
-    pub(crate) fn provider(&self) -> &Provider { &self.provider }
-    pub(crate) fn declaration(&self) -> &VisionConnection { &self.declaration }
-    pub(crate) fn into_provider(self) -> Provider { self.provider }
+    pub(crate) fn provider(&self) -> &Provider {
+        &self.provider
+    }
+    pub(crate) fn declaration(&self) -> &VisionConnection {
+        &self.declaration
+    }
+    pub(crate) fn into_provider(self) -> Provider {
+        self.provider
+    }
 }
 
 pub(crate) fn local(u: &Url) -> bool {
@@ -148,16 +178,24 @@ pub(crate) fn catalog_urls(provider: &Provider) -> Res<(Url, Url)> {
     // and backslashes, which would conceal an ambiguous user-entered route.
     let (_, authority_and_path) = raw.split_once("://").ok_or(MANUAL)?;
     let (authority, path) = authority_and_path.split_once('/').ok_or(MANUAL)?;
-    if authority.is_empty() || authority.contains('@')
+    if authority.is_empty()
+        || authority.contains('@')
         || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         || raw.contains(['\\', '?', '#'])
-        || path.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
-        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
     {
         return Err(MANUAL.into());
     }
     let endpoint = provider.endpoint_url().map_err(|_| MANUAL)?;
-    let prefix = endpoint.path().strip_suffix("/chat/completions").ok_or(MANUAL)?;
+    let prefix = endpoint
+        .path()
+        .strip_suffix("/chat/completions")
+        .ok_or(MANUAL)?;
     let models_path = format!("{prefix}/models");
     let mut models = endpoint.clone();
     models.set_path(&models_path);
@@ -178,9 +216,13 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
     const MAX_MODELS: usize = 128;
     const MANUAL: &str = "模型列表格式不受支持。请手动填写模型名。";
     #[derive(Deserialize)]
-    struct List { data: Vec<Model> }
+    struct List {
+        data: Vec<Model>,
+    }
     #[derive(Deserialize)]
-    struct Model { id: String }
+    struct Model {
+        id: String,
+    }
 
     if body.len() > MAX_CATALOG_BODY {
         return Err("模型列表过大。请手动填写模型名。".into());
@@ -189,7 +231,8 @@ pub(crate) fn decode_catalog(body: &[u8], bearer: Option<&str>) -> Res<ModelCata
     let mut models = Vec::new();
     let mut clipped = false;
     for Model { id } in list.data {
-        if id.is_empty() || id.len() > 256
+        if id.is_empty()
+            || id.len() > 256
             || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
             || bearer.is_some_and(|key| id.contains(key))
             || models.contains(&id)
@@ -224,7 +267,10 @@ pub(crate) const EXPLORER_DIRECT_JPEG_PREVIEW_READY: bool = true;
 pub(crate) const EXPLORER_LARGE_JPEG_PREVIEW_READY: bool = true;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) enum TextDispatchMode { Direct, Compose }
+pub(crate) enum TextDispatchMode {
+    Direct,
+    Compose,
+}
 
 /// An opted-in Anywhere action is descriptor-only until a native result is chosen.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,12 +307,18 @@ pub(crate) struct TextDispatch {
     pub(crate) super_panel_jpeg_downsample: bool,
 }
 
-fn is_false(value: &bool) -> bool { !*value }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Preset {
-    #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_shortcut_history_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub history_id: Option<String>,
     pub name: String,
     pub keyword: String,
@@ -284,7 +336,11 @@ pub struct Preset {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Shortcut {
-    #[serde(default, deserialize_with = "read_shortcut_history_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_shortcut_history_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub history_id: Option<String>,
     pub name: String,
     pub keyword: String,
@@ -301,12 +357,20 @@ pub struct Shortcut {
     pub file_extensions: Vec<String>,
 }
 pub(crate) fn valid_shortcut_history_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn read_shortcut_history_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+fn read_shortcut_history_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_str().filter(|id| valid_shortcut_history_id(id)).map(str::to_owned))
+    Ok(value
+        .as_str()
+        .filter(|id| valid_shortcut_history_id(id))
+        .map(str::to_owned))
 }
 
 fn null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -381,13 +445,15 @@ impl SettingsArea {
             let mut next = draft.clone();
             // These preferences are saved independently of the host draft.
             next.panel_grid = current.panel_grid;
-            next.embedded_plugin_editors.clone_from(&current.embedded_plugin_editors);
+            next.embedded_plugin_editors
+                .clone_from(&current.embedded_plugin_editors);
             next.action_aliases.clone_from(&current.action_aliases);
             next.action_hotkeys.clone_from(&current.action_hotkeys);
             next.double_pinyin = current.double_pinyin;
             next.interface_font.clone_from(&current.interface_font);
             next.providers.clone_from(&current.providers);
-            next.vision_connections.clone_from(&current.vision_connections);
+            next.vision_connections
+                .clone_from(&current.vision_connections);
             next.presets.clone_from(&current.presets);
             next.shortcuts.clone_from(&current.shortcuts);
             return next;
@@ -397,7 +463,8 @@ impl SettingsArea {
             Self::Anywhere => {
                 next.providers.clone_from(&draft.providers);
                 next.presets.clone_from(&draft.presets);
-                next.vision_connections.clone_from(&draft.vision_connections);
+                next.vision_connections
+                    .clone_from(&draft.vision_connections);
             }
             Self::Shortcuts => next.shortcuts.clone_from(&draft.shortcuts),
             Self::Host => unreachable!(),
@@ -502,7 +569,11 @@ pub(crate) fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<Strin
         let start = old.as_ptr() as usize - raw.as_ptr() as usize;
         result.replace_range(start..start + old.len(), value);
     } else {
-        let end = raw.trim_end().len().checked_sub(1).filter(|&i| raw.as_bytes()[i] == b'}')
+        let end = raw
+            .trim_end()
+            .len()
+            .checked_sub(1)
+            .filter(|&i| raw.as_bytes()[i] == b'}')
             .ok_or("配置必须为 JSON 对象。")?;
         let separator = if fields.is_empty() { "" } else { "," };
         result.insert_str(end, &format!("{separator}\"{key}\":{value}"));
@@ -515,30 +586,64 @@ pub(crate) fn patch_config_field(raw: &str, key: &str, value: &str) -> Res<Strin
 fn appearance_patch_preserves_unrelated_bytes() {
     use crate::{launcher_theme::ThemeChoice, result_layout::ResultLayout};
     let raw = "\u{feff}{ \"UiTheme\" : \"Dark\", \"Extra\": 1e10000, \"Shortcuts\": [{\"Name\":\"旧\"}] }\n";
-    let patched = AppearanceChange::Theme(ThemeChoice::Light).update_json(raw).unwrap();
+    let patched = AppearanceChange::Theme(ThemeChoice::Light)
+        .update_json(raw)
+        .unwrap();
     assert_eq!(patched, raw.replacen("\"Dark\"", "\"Light\"", 1));
     assert_eq!(
-        AppearanceChange::Layout(ResultLayout::Grouped).update_json("{}").unwrap(),
+        AppearanceChange::Layout(ResultLayout::Grouped)
+            .update_json("{}")
+            .unwrap(),
         "{\"ResultLayout\":\"Grouped\"}"
     );
-    assert!(AppearanceChange::Layout(ResultLayout::List).update_json("[]").is_err());
+    assert!(AppearanceChange::Layout(ResultLayout::List)
+        .update_json("[]")
+        .is_err());
 
     use crate::search::ShuangpinScheme::{Off, Xiaohe};
     let raw = "\u{feff}{ \"Earlier\": \"Off\", \"DoublePinyin\" : \"Off\", \"Extra\": [1, 2] }\n";
-    let patched = AppearanceChange::DoublePinyin(Xiaohe).update_json(raw).unwrap();
-    assert_eq!(patched, raw.replace("\"DoublePinyin\" : \"Off\"", "\"DoublePinyin\" : \"Xiaohe\""));
-    assert_eq!(AppearanceChange::DoublePinyin(Off).update_json(&patched).unwrap(), raw);
+    let patched = AppearanceChange::DoublePinyin(Xiaohe)
+        .update_json(raw)
+        .unwrap();
+    assert_eq!(
+        patched,
+        raw.replace(
+            "\"DoublePinyin\" : \"Off\"",
+            "\"DoublePinyin\" : \"Xiaohe\""
+        )
+    );
+    assert_eq!(
+        AppearanceChange::DoublePinyin(Off)
+            .update_json(&patched)
+            .unwrap(),
+        raw
+    );
     let legacy = "{ \"Extra\": [1, 2] }\n";
     assert_eq!(Settings::parse(legacy).unwrap().double_pinyin, Xiaohe);
-    let patched = AppearanceChange::DoublePinyin(Off).update_json(legacy).unwrap();
+    let patched = AppearanceChange::DoublePinyin(Off)
+        .update_json(legacy)
+        .unwrap();
     assert_eq!(Settings::parse(&patched).unwrap().double_pinyin, Off);
 
-    let font = crate::launcher_theme::InterfaceFont { family: "等线".into(), size: 17 };
-    let patched = AppearanceChange::Font(font.clone()).update_json(legacy).unwrap();
-    assert_eq!(patched, legacy.replace('}', r#","InterfaceFont":{"Family":"等线","Size":17}}"#));
+    let font = crate::launcher_theme::InterfaceFont {
+        family: "等线".into(),
+        size: 17,
+    };
+    let patched = AppearanceChange::Font(font.clone())
+        .update_json(legacy)
+        .unwrap();
+    assert_eq!(
+        patched,
+        legacy.replace('}', r#","InterfaceFont":{"Family":"等线","Size":17}}"#)
+    );
     let current = Settings::parse(&patched).unwrap();
     assert_eq!(current.interface_font, font);
-    assert_eq!(SettingsArea::Host.merge(&current, &Settings::default()).interface_font, font);
+    assert_eq!(
+        SettingsArea::Host
+            .merge(&current, &Settings::default())
+            .interface_font,
+        font
+    );
 }
 
 #[cfg(test)]
@@ -559,7 +664,10 @@ fn panel_grid_preference_round_trips_independently() {
     let mut live = old.clone();
     grouped.apply(&mut live);
     assert!(!grouped.changes(&live));
-    assert!(matches!(grouped.current(&live), AppearanceChange::PanelGrid(true)));
+    assert!(matches!(
+        grouped.current(&live),
+        AppearanceChange::PanelGrid(true)
+    ));
     assert_eq!(live.result_layout, old.result_layout);
 
     let mut parked_host = old;
@@ -568,8 +676,13 @@ fn panel_grid_preference_round_trips_independently() {
     assert!(host_saved.panel_grid);
     assert_eq!(host_saved.result_layout, ResultLayout::List);
 
-    let list_json = AppearanceChange::PanelGrid(false).update_json(&grouped_json).unwrap();
-    assert_eq!(list_json, grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1));
+    let list_json = AppearanceChange::PanelGrid(false)
+        .update_json(&grouped_json)
+        .unwrap();
+    assert_eq!(
+        list_json,
+        grouped_json.replacen("\"PanelGrid\":true", "\"PanelGrid\":false", 1)
+    );
     assert_eq!(grouped_json.replacen(",\"PanelGrid\":true", "", 1), legacy);
     let reloaded = Settings::parse(&list_json).unwrap();
     assert!(!reloaded.panel_grid);
@@ -669,7 +782,10 @@ fn preset(n: &str, k: &str, p: &str) -> Preset {
 impl Settings {
     pub(crate) fn shortcut_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
         let mut counts = std::collections::HashMap::new();
-        for id in self.shortcuts.iter().filter_map(|shortcut| shortcut.history_id.as_ref())
+        for id in self
+            .shortcuts
+            .iter()
+            .filter_map(|shortcut| shortcut.history_id.as_ref())
             .filter(|id| valid_shortcut_history_id(id))
         {
             *counts.entry(id.clone()).or_default() += 1;
@@ -677,7 +793,10 @@ impl Settings {
         counts
     }
 
-    pub(crate) fn repair_shortcut_history_ids(&mut self, mut generate: impl FnMut() -> Res<String>) -> Res<()> {
+    pub(crate) fn repair_shortcut_history_ids(
+        &mut self,
+        mut generate: impl FnMut() -> Res<String>,
+    ) -> Res<()> {
         let counts = self.shortcut_history_id_counts();
         // Reserve the original IDs, including duplicates, and every new ID allocated in this draft.
         let mut used: std::collections::HashSet<_> = counts.keys().cloned().collect();
@@ -701,7 +820,10 @@ impl Settings {
     #[cfg(any(windows, test))]
     fn preset_history_id_counts(&self) -> std::collections::HashMap<String, usize> {
         let mut counts = std::collections::HashMap::new();
-        for id in self.presets.iter().filter_map(|preset| preset.history_id.as_ref())
+        for id in self
+            .presets
+            .iter()
+            .filter_map(|preset| preset.history_id.as_ref())
             .filter(|id| valid_shortcut_history_id(id))
         {
             *counts.entry(id.clone()).or_default() += 1;
@@ -712,17 +834,27 @@ impl Settings {
     #[cfg(any(windows, test))]
     pub(crate) fn eligible_preset_history_ids(&self) -> std::collections::HashSet<&str> {
         let counts = self.preset_history_id_counts();
-        self.presets.iter().filter_map(|preset| {
-            let id = preset.history_id.as_deref()?;
-            let provider = preset.provider.as_deref().unwrap_or("");
-            (preset.web_url.is_none() && counts.get(id) == Some(&1)
-                && self.providers.iter().any(|p| p.id.eq_ignore_ascii_case(provider)))
+        self.presets
+            .iter()
+            .filter_map(|preset| {
+                let id = preset.history_id.as_deref()?;
+                let provider = preset.provider.as_deref().unwrap_or("");
+                (preset.web_url.is_none()
+                    && counts.get(id) == Some(&1)
+                    && self
+                        .providers
+                        .iter()
+                        .any(|p| p.id.eq_ignore_ascii_case(provider)))
                 .then_some(id)
-        }).collect()
+            })
+            .collect()
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn repair_preset_history_ids(&mut self, mut generate: impl FnMut() -> Res<String>) -> Res<()> {
+    pub(crate) fn repair_preset_history_ids(
+        &mut self,
+        mut generate: impl FnMut() -> Res<String>,
+    ) -> Res<()> {
         let counts = self.preset_history_id_counts();
         // Include browser and duplicate IDs so this save cannot transfer a claim.
         let mut reserved: std::collections::HashSet<_> = counts.keys().cloned().collect();
@@ -773,7 +905,9 @@ impl Settings {
             // A previous binary only interprets TranslationProvider against
             // the shared list. An opted-in host must never leave a legacy ID.
             v.translation_provider.clear();
-            if providers.len() > 64 { return Err("主程序最多可保存 64 个 AI 提供商。".into()); }
+            if providers.len() > 64 {
+                return Err("主程序最多可保存 64 个 AI 提供商。".into());
+            }
             for entry in providers {
                 entry.validate()?;
                 if !keys.insert(entry.provider.id.trim().to_lowercase()) {
@@ -785,8 +919,11 @@ impl Settings {
             return Err("目标语言不能为空。".into());
         }
         for shortcut in &mut v.shortcuts {
-            shortcut.file_extensions = shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
-            if !shortcut.file_extensions.is_empty() && !supported_file_shortcut(std::path::Path::new(&shortcut.path)) {
+            shortcut.file_extensions =
+                shortcut_file_extensions(shortcut.file_extensions.iter().map(String::as_str))?;
+            if !shortcut.file_extensions.is_empty()
+                && !supported_file_shortcut(std::path::Path::new(&shortcut.path))
+            {
                 return Err("处理面板选中文件的快捷指令只支持 .ps1 或 .exe。".into());
             }
         }
@@ -801,11 +938,19 @@ impl Settings {
     }
 
     pub(crate) fn translation_providers(&self) -> impl Iterator<Item = &Provider> {
-        self.providers.iter().filter(|provider| self.uses_legacy_translation()
-            && provider.id.eq_ignore_ascii_case(&self.translation_provider)).chain(
-            self.host_providers.iter().flatten().filter(|entry| entry.enabled)
-                .map(|entry| &entry.provider),
-        )
+        self.providers
+            .iter()
+            .filter(|provider| {
+                self.uses_legacy_translation()
+                    && provider.id.eq_ignore_ascii_case(&self.translation_provider)
+            })
+            .chain(
+                self.host_providers
+                    .iter()
+                    .flatten()
+                    .filter(|entry| entry.enabled)
+                    .map(|entry| &entry.provider),
+            )
     }
 
     pub(crate) fn uses_legacy_translation(&self) -> bool {
@@ -813,24 +958,32 @@ impl Settings {
     }
 
     pub(crate) fn remote_auto_translation_allowed(&self, provider: &Provider) -> bool {
-        self.allow_remote_auto_translate && self.approved_remote_translation.as_ref() == Some(provider)
+        self.allow_remote_auto_translate
+            && self.approved_remote_translation.as_ref() == Some(provider)
     }
 
     fn bound_host_translation_provider(&self) -> Option<&Provider> {
-        if self.uses_legacy_translation() { return None; }
+        if self.uses_legacy_translation() {
+            return None;
+        }
         let id = self.translation_provider_id();
-        let mut matching = self.translation_providers().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+        let mut matching = self
+            .translation_providers()
+            .filter(|provider| provider.id.eq_ignore_ascii_case(id));
         let first = matching.next()?;
         (matching.next().is_none()).then_some(first)
     }
 
     pub(crate) fn bound_remote_translation_is_approved(&self) -> bool {
-        self.bound_host_translation_provider().is_some_and(|provider| self.remote_auto_translation_allowed(provider))
+        self.bound_host_translation_provider()
+            .is_some_and(|provider| self.remote_auto_translation_allowed(provider))
     }
 
     pub(crate) fn set_remote_auto_translation(&mut self, allow: bool) -> Res<()> {
         let approved = if allow {
-            let provider = self.bound_host_translation_provider().filter(|provider| !provider.is_local())
+            let provider = self
+                .bound_host_translation_provider()
+                .filter(|provider| !provider.is_local())
                 .ok_or("请先选择要允许自动翻译的远程连接。")?;
             Some(provider.clone())
         } else {
@@ -842,7 +995,11 @@ impl Settings {
     }
 
     pub(crate) fn translation_provider_id(&self) -> &str {
-        if self.host_providers.is_some() { &self.host_translation_provider } else { &self.translation_provider }
+        if self.host_providers.is_some() {
+            &self.host_translation_provider
+        } else {
+            &self.translation_provider
+        }
     }
 
     pub(crate) fn pick_translation_engine(&self) -> PickTranslationEngine {
@@ -856,7 +1013,8 @@ impl Settings {
     }
 
     pub(crate) fn azure_auto_translation_allowed(&self) -> bool {
-        self.approved_azure_auto_translation_region.as_deref() == Some(&self.azure_translator_region)
+        self.approved_azure_auto_translation_region.as_deref()
+            == Some(&self.azure_translator_region)
     }
 
     #[cfg(any(windows, test))]
@@ -870,27 +1028,55 @@ impl Settings {
         }
     }
     pub(crate) fn vision_target(&self, id: &str) -> Option<VisionTarget> {
-        if self.vision_connections.len() > 64 || id.is_empty() || id.len() > 128 { return None; }
-        let mut providers = self.providers.iter().filter(|p| p.id.eq_ignore_ascii_case(id));
+        if self.vision_connections.len() > 64 || id.is_empty() || id.len() > 128 {
+            return None;
+        }
+        let mut providers = self
+            .providers
+            .iter()
+            .filter(|p| p.id.eq_ignore_ascii_case(id));
         let provider = providers.next()?;
-        if providers.next().is_some() { return None; }
-        let mut claims = self.vision_connections.iter().filter(|c| c.provider_id.eq_ignore_ascii_case(id));
+        if providers.next().is_some() {
+            return None;
+        }
+        let mut claims = self
+            .vision_connections
+            .iter()
+            .filter(|c| c.provider_id.eq_ignore_ascii_case(id));
         let declaration = claims.next()?;
-        if claims.next().is_some() || !declaration.matches_provider(provider) { return None; }
-        Some(VisionTarget { provider: provider.clone(), declaration: declaration.clone() })
+        if claims.next().is_some() || !declaration.matches_provider(provider) {
+            return None;
+        }
+        Some(VisionTarget {
+            provider: provider.clone(),
+            declaration: declaration.clone(),
+        })
     }
 
     /// The editor passes an exact user-checked declaration, never a stale
     /// checkbox value. Changing or revoking it clears dependent image opt-ins.
     #[cfg(any(windows, test))]
-    pub(crate) fn stage_vision_connection(&mut self, prior: &Provider, next: &Provider,
-                                          declaration: Option<VisionConnection>) -> Res<()> {
-        if declaration.as_ref().is_some_and(|mark| !mark.matches_provider(next)) {
+    pub(crate) fn stage_vision_connection(
+        &mut self,
+        prior: &Provider,
+        next: &Provider,
+        declaration: Option<VisionConnection>,
+    ) -> Res<()> {
+        if declaration
+            .as_ref()
+            .is_some_and(|mark| !mark.matches_provider(next))
+        {
             return Err("连接或模型已经改变，请重新勾选图片输入。".into());
         }
-        let is_edited_id = |id: &str| id.eq_ignore_ascii_case(&prior.id) || id.eq_ignore_ascii_case(&next.id);
-        let current: Vec<_> = self.vision_connections.iter().filter(|mark| is_edited_id(&mark.provider_id)).collect();
-        if prior == next && current.len() == usize::from(declaration.is_some())
+        let is_edited_id =
+            |id: &str| id.eq_ignore_ascii_case(&prior.id) || id.eq_ignore_ascii_case(&next.id);
+        let current: Vec<_> = self
+            .vision_connections
+            .iter()
+            .filter(|mark| is_edited_id(&mark.provider_id))
+            .collect();
+        if prior == next
+            && current.len() == usize::from(declaration.is_some())
             && current.first().copied() == declaration.as_ref()
         {
             return Ok(());
@@ -900,7 +1086,9 @@ impl Settings {
         }
         if !current.is_empty() || declaration.is_some() || prior != next {
             self.revoke_vision_connection(&prior.id);
-            if !prior.id.eq_ignore_ascii_case(&next.id) { self.revoke_vision_connection(&next.id); }
+            if !prior.id.eq_ignore_ascii_case(&next.id) {
+                self.revoke_vision_connection(&next.id);
+            }
         }
         self.vision_connections.extend(declaration);
         Ok(())
@@ -908,9 +1096,14 @@ impl Settings {
 
     #[cfg(any(windows, test))]
     pub(crate) fn revoke_vision_connection(&mut self, id: &str) {
-        self.vision_connections.retain(|mark| !mark.provider_id.eq_ignore_ascii_case(id));
+        self.vision_connections
+            .retain(|mark| !mark.provider_id.eq_ignore_ascii_case(id));
         for preset in &mut self.presets {
-            if preset.provider.as_deref().is_some_and(|provider| provider.eq_ignore_ascii_case(id)) {
+            if preset
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider.eq_ignore_ascii_case(id))
+            {
                 if let Some(policy) = &mut preset.text_dispatch {
                     policy.question_image = false;
                     policy.super_panel_png = false;
@@ -926,35 +1119,52 @@ impl Settings {
     /// Resolve parameters only; this is neither native file proof nor consent.
     pub(crate) fn super_panel_file_body_provider(&self, preset: &Preset) -> Option<Provider> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_file_body || preset.web_url.is_some() || !self.presets.contains(preset)
+        if !policy.super_panel_file_body
+            || preset.web_url.is_some()
+            || !self.presets.contains(preset)
             || policy.mode != TextDispatchMode::Compose
         {
             return None;
         }
         let id = preset.provider.as_deref()?;
-        let mut providers = self.providers.iter().filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
+        let mut providers = self
+            .providers
+            .iter()
+            .filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
         let provider = providers.next()?;
-        (providers.next().is_none() && provider.accepts_file_body_dispatch()).then(|| provider.clone())
+        (providers.next().is_none() && provider.accepts_file_body_dispatch())
+            .then(|| provider.clone())
     }
 
     /// Saved exact Direct scope; the caller still must freeze and explicitly confirm the file.
     pub(crate) fn super_panel_direct_file_provider(&self, preset: &Preset) -> Option<Provider> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_file_direct || policy.mode != TextDispatchMode::Direct
-            || preset.system_prompt.trim().is_empty() || preset.web_url.is_some() || !self.presets.contains(preset)
+        if !policy.super_panel_file_direct
+            || policy.mode != TextDispatchMode::Direct
+            || preset.system_prompt.trim().is_empty()
+            || preset.web_url.is_some()
+            || !self.presets.contains(preset)
         {
             return None;
         }
         let id = preset.provider.as_deref()?;
-        let mut providers = self.providers.iter().filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
+        let mut providers = self
+            .providers
+            .iter()
+            .filter(|candidate| candidate.id.eq_ignore_ascii_case(id));
         let provider = providers.next()?;
-        (providers.next().is_none() && provider.accepts_file_body_dispatch()).then(|| provider.clone())
+        (providers.next().is_none() && provider.accepts_file_body_dispatch())
+            .then(|| provider.clone())
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn revoke_file_body_presets(&mut self, provider_id: &str) {
         for preset in &mut self.presets {
-            if preset.provider.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(provider_id)) {
+            if preset
+                .provider
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(provider_id))
+            {
                 if let Some(policy) = &mut preset.text_dispatch {
                     policy.super_panel_file_body = false;
                     policy.super_panel_file_direct = false;
@@ -964,7 +1174,10 @@ impl Settings {
     }
 
     pub(crate) fn question_image_target(&self, preset: &Preset) -> Option<VisionTarget> {
-        if preset.web_url.is_some() || !preset.text_dispatch.is_some_and(|policy| policy.question_image)
+        if preset.web_url.is_some()
+            || !preset
+                .text_dispatch
+                .is_some_and(|policy| policy.question_image)
             || !self.presets.contains(preset)
         {
             return None;
@@ -974,8 +1187,10 @@ impl Settings {
 
     pub(crate) fn super_panel_png_target(&self, preset: &Preset) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_png || policy.mode != TextDispatchMode::Compose
-            || preset.web_url.is_some() || !self.presets.contains(preset)
+        if !policy.super_panel_png
+            || policy.mode != TextDispatchMode::Compose
+            || preset.web_url.is_some()
+            || !self.presets.contains(preset)
         {
             return None;
         }
@@ -985,8 +1200,10 @@ impl Settings {
     #[cfg(any(windows, test))]
     pub(crate) fn super_panel_jpeg_target(&self, preset: &Preset) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
-        if !policy.super_panel_jpeg || policy.mode != TextDispatchMode::Compose
-            || preset.web_url.is_some() || !self.presets.contains(preset)
+        if !policy.super_panel_jpeg
+            || policy.mode != TextDispatchMode::Compose
+            || preset.web_url.is_some()
+            || !self.presets.contains(preset)
         {
             return None;
         }
@@ -995,33 +1212,50 @@ impl Settings {
 
     #[cfg(any(windows, test))]
     pub(crate) fn super_panel_direct_png_target(&self, preset: &Preset) -> Option<VisionTarget> {
-        if !self.presets.contains(preset) { return None; }
+        if !self.presets.contains(preset) {
+            return None;
+        }
         self.super_panel_direct_png_draft_target(preset)
     }
 
     /// Validate a prospective Settings row only; the execution path above
     /// additionally requires its exact presence in the live and disk settings.
     #[cfg(any(windows, test))]
-    pub(crate) fn super_panel_direct_png_draft_target(&self, preset: &Preset) -> Option<VisionTarget> {
+    pub(crate) fn super_panel_direct_png_draft_target(
+        &self,
+        preset: &Preset,
+    ) -> Option<VisionTarget> {
         self.direct_panel_image_draft_target(preset, preset.text_dispatch?.super_panel_png_direct)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn super_panel_direct_jpeg_target(&self, preset: &Preset) -> Option<VisionTarget> {
-        if !self.presets.contains(preset) { return None; }
+        if !self.presets.contains(preset) {
+            return None;
+        }
         self.super_panel_direct_jpeg_draft_target(preset)
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn super_panel_direct_jpeg_draft_target(&self, preset: &Preset) -> Option<VisionTarget> {
+    pub(crate) fn super_panel_direct_jpeg_draft_target(
+        &self,
+        preset: &Preset,
+    ) -> Option<VisionTarget> {
         self.direct_panel_image_draft_target(preset, preset.text_dispatch?.super_panel_jpeg_direct)
     }
 
     #[cfg(any(windows, test))]
-    fn direct_panel_image_draft_target(&self, preset: &Preset, opted_in: bool) -> Option<VisionTarget> {
+    fn direct_panel_image_draft_target(
+        &self,
+        preset: &Preset,
+        opted_in: bool,
+    ) -> Option<VisionTarget> {
         let policy = preset.text_dispatch?;
-        if !opted_in || policy.mode != TextDispatchMode::Direct || preset.web_url.is_some()
-            || preset.system_prompt.trim().is_empty() || preset.system_prompt.contains('\0')
+        if !opted_in
+            || policy.mode != TextDispatchMode::Direct
+            || preset.web_url.is_some()
+            || preset.system_prompt.trim().is_empty()
+            || preset.system_prompt.contains('\0')
             || preset.system_prompt.len() > crate::host_input::MAX_TEXT_BYTES
         {
             return None;
@@ -1051,18 +1285,30 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
     let initial = Settings::default();
     let id = initial.providers[0].id.as_str();
     assert!(initial.vision_target(id).is_none());
-    assert!(!serde_json::to_string(&initial).unwrap().contains("VisionConnections"));
+    assert!(!serde_json::to_string(&initial)
+        .unwrap()
+        .contains("VisionConnections"));
     let mut staged = initial.clone();
     staged.vision_connections.push(VisionConnection {
-        provider_id: id.into(), endpoint: initial.providers[0].url.clone(), model: initial.providers[0].model.clone(),
+        provider_id: id.into(),
+        endpoint: initial.providers[0].url.clone(),
+        model: initial.providers[0].model.clone(),
         mode: VisionMode::OpenAiChatPng,
     });
     let parsed = Settings::parse(&serde_json::to_string(&staged).unwrap()).unwrap();
-    assert!(parsed.vision_target(id).is_some_and(|target| target.provider() == &initial.providers[0]));
+    assert!(parsed
+        .vision_target(id)
+        .is_some_and(|target| target.provider() == &initial.providers[0]));
     for area in [SettingsArea::Host, SettingsArea::Shortcuts] {
-        assert_eq!(area.merge(&parsed, &initial).vision_connections, parsed.vision_connections);
+        assert_eq!(
+            area.merge(&parsed, &initial).vision_connections,
+            parsed.vision_connections
+        );
     }
-    assert!(SettingsArea::Anywhere.merge(&parsed, &initial).vision_connections.is_empty());
+    assert!(SettingsArea::Anywhere
+        .merge(&parsed, &initial)
+        .vision_connections
+        .is_empty());
     let mut changed = parsed.clone();
     changed.providers[0].model.push_str("-changed");
     assert!(changed.vision_target(id).is_none());
@@ -1071,7 +1317,9 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
     changed.vision_connections[0].endpoint = changed.providers[0].url.clone();
     assert!(changed.vision_target(id).is_none());
     changed = parsed;
-    changed.vision_connections.push(changed.vision_connections[0].clone());
+    changed
+        .vision_connections
+        .push(changed.vision_connections[0].clone());
     assert!(changed.vision_target(id).is_none());
 }
 
@@ -1080,21 +1328,43 @@ fn vision_mark_is_explicit_exact_and_preserved_by_ordinary_settings_areas() {
 fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_presets() {
     let mut settings = Settings::default();
     let initial = settings.providers[0].clone();
-    let text_only = TextDispatch { mode: TextDispatchMode::Compose, home: false, super_panel: true, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false };
-    assert!(!serde_json::to_string(&text_only).unwrap().contains("QuestionImage"));
-    let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
+    let text_only = TextDispatch {
+        mode: TextDispatchMode::Compose,
+        home: false,
+        super_panel: true,
+        question_image: false,
+        super_panel_file_body: false,
+        super_panel_file_direct: false,
+        super_panel_png: false,
+        super_panel_png_direct: false,
+        super_panel_jpeg: false,
+        super_panel_jpeg_direct: false,
+        super_panel_jpeg_downsample: false,
+    };
+    assert!(!serde_json::to_string(&text_only)
+        .unwrap()
+        .contains("QuestionImage"));
+    let legacy: TextDispatch =
+        serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":false}"#).unwrap();
     assert!(!legacy.question_image);
 
     let exact = VisionConnection::for_provider(&initial).unwrap();
-    settings.stage_vision_connection(&initial, &initial, Some(exact.clone())).unwrap();
+    settings
+        .stage_vision_connection(&initial, &initial, Some(exact.clone()))
+        .unwrap();
     settings.presets[0].text_dispatch = Some(TextDispatch {
-        home: false, super_panel: false, question_image: true, ..text_only
+        home: false,
+        super_panel: false,
+        question_image: true,
+        ..text_only
     });
     settings.presets[1].text_dispatch = Some(text_only);
     let uid = settings.presets[0].clone();
     let first = settings.question_image_target(&uid).unwrap();
     assert_eq!(first.declaration(), &exact);
-    assert!(settings.question_image_target(&settings.presets[1]).is_none());
+    assert!(settings
+        .question_image_target(&settings.presets[1])
+        .is_none());
     let mut stale = uid.clone();
     stale.system_prompt.push_str(" changed");
     assert!(settings.question_image_target(&stale).is_none());
@@ -1102,18 +1372,43 @@ fn vision_connection_change_revokes_image_only_and_new_mark_does_not_reenable_pr
     let mut remapped = initial.clone();
     remapped.id = initial.id.to_ascii_uppercase();
     remapped.model.push_str("-new");
-    assert!(settings.stage_vision_connection(&initial, &remapped, Some(exact)).is_err());
-    settings.stage_vision_connection(&initial, &remapped, None).unwrap();
+    assert!(settings
+        .stage_vision_connection(&initial, &remapped, Some(exact))
+        .is_err());
+    settings
+        .stage_vision_connection(&initial, &remapped, None)
+        .unwrap();
     settings.providers[0] = remapped.clone();
     let policy = settings.presets[0].text_dispatch.unwrap();
-    assert!(!policy.question_image && !policy.home && !policy.super_panel && policy.mode == TextDispatchMode::Compose);
+    assert!(
+        !policy.question_image
+            && !policy.home
+            && !policy.super_panel
+            && policy.mode == TextDispatchMode::Compose
+    );
     assert_eq!(settings.presets[1].text_dispatch, Some(text_only));
-    settings.stage_vision_connection(&remapped, &remapped, Some(VisionConnection::for_provider(&remapped).unwrap())).unwrap();
-    assert!(settings.question_image_target(&settings.presets[0]).is_none());
-    settings.presets[0].text_dispatch = Some(TextDispatch { question_image: true, ..policy });
-    assert!(settings.question_image_target(&settings.presets[0]).is_some());
+    settings
+        .stage_vision_connection(
+            &remapped,
+            &remapped,
+            Some(VisionConnection::for_provider(&remapped).unwrap()),
+        )
+        .unwrap();
+    assert!(settings
+        .question_image_target(&settings.presets[0])
+        .is_none());
+    settings.presets[0].text_dispatch = Some(TextDispatch {
+        question_image: true,
+        ..policy
+    });
+    assert!(settings
+        .question_image_target(&settings.presets[0])
+        .is_some());
     settings.revoke_vision_connection(&remapped.id);
-    assert!(settings.vision_connections.is_empty() && !settings.presets[0].text_dispatch.unwrap().question_image);
+    assert!(
+        settings.vision_connections.is_empty()
+            && !settings.presets[0].text_dispatch.unwrap().question_image
+    );
     assert_eq!(settings.presets[1].text_dispatch, Some(text_only));
 }
 
@@ -1123,39 +1418,79 @@ fn selected_png_needs_its_own_saved_compose_opt_in_and_current_vision_declaratio
     let mut settings = Settings::default();
     let provider = settings.providers[0].clone();
     let legacy: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":true,"SuperPanel":true,"QuestionImage":true,"SuperPanelFileBody":true}"#).unwrap();
-    assert!(!legacy.super_panel_png && !legacy.super_panel_png_direct
-        && !serde_json::to_string(&legacy).unwrap().contains("SuperPanelPng"));
-    settings.stage_vision_connection(&provider, &provider, Some(VisionConnection::for_provider(&provider).unwrap())).unwrap();
+    assert!(
+        !legacy.super_panel_png
+            && !legacy.super_panel_png_direct
+            && !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("SuperPanelPng")
+    );
+    settings
+        .stage_vision_connection(
+            &provider,
+            &provider,
+            Some(VisionConnection::for_provider(&provider).unwrap()),
+        )
+        .unwrap();
     settings.presets[0].text_dispatch = Some(legacy);
-    assert!(settings.question_image_target(&settings.presets[0]).is_some());
-    assert!(settings.super_panel_png_target(&settings.presets[0]).is_none());
+    assert!(settings
+        .question_image_target(&settings.presets[0])
+        .is_some());
+    assert!(settings
+        .super_panel_png_target(&settings.presets[0])
+        .is_none());
 
-    let png = TextDispatch { home: false, super_panel: false, question_image: false, super_panel_file_body: false,
+    let png = TextDispatch {
+        home: false,
+        super_panel: false,
+        question_image: false,
+        super_panel_file_body: false,
         super_panel_file_direct: false,
-        super_panel_png: true, ..legacy };
+        super_panel_png: true,
+        ..legacy
+    };
     settings.presets[0].text_dispatch = Some(png);
     let cfg = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
     assert_eq!(cfg.presets[0].text_dispatch, Some(png));
     assert!(cfg.super_panel_png_target(&cfg.presets[0]).is_some());
     assert!(cfg.question_image_target(&cfg.presets[0]).is_none());
     let mut direct = cfg.clone();
-    direct.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..png });
-    assert!(direct.super_panel_png_target(&direct.presets[0]).is_none());
-    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_none());
     direct.presets[0].text_dispatch = Some(TextDispatch {
-        mode: TextDispatchMode::Direct, super_panel_png: false, super_panel_png_direct: true, ..png
+        mode: TextDispatchMode::Direct,
+        ..png
+    });
+    assert!(direct.super_panel_png_target(&direct.presets[0]).is_none());
+    assert!(direct
+        .super_panel_direct_png_target(&direct.presets[0])
+        .is_none());
+    direct.presets[0].text_dispatch = Some(TextDispatch {
+        mode: TextDispatchMode::Direct,
+        super_panel_png: false,
+        super_panel_png_direct: true,
+        ..png
     });
     let mut direct = Settings::parse(&serde_json::to_string(&direct).unwrap()).unwrap();
-    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_some());
+    assert!(direct
+        .super_panel_direct_png_target(&direct.presets[0])
+        .is_some());
     assert!(direct.super_panel_png_target(&direct.presets[0]).is_none());
     assert!(direct.question_image_target(&direct.presets[0]).is_none());
     direct.revoke_vision_connection(&provider.id);
-    assert!(!direct.presets[0].text_dispatch.unwrap().super_panel_png_direct);
-    assert!(direct.super_panel_direct_png_target(&direct.presets[0]).is_none());
+    assert!(
+        !direct.presets[0]
+            .text_dispatch
+            .unwrap()
+            .super_panel_png_direct
+    );
+    assert!(direct
+        .super_panel_direct_png_target(&direct.presets[0])
+        .is_none());
     let mut changed = cfg;
     changed.revoke_vision_connection(&provider.id);
     assert!(!changed.presets[0].text_dispatch.unwrap().super_panel_png);
-    assert!(changed.super_panel_png_target(&changed.presets[0]).is_none());
+    assert!(changed
+        .super_panel_png_target(&changed.presets[0])
+        .is_none());
 }
 
 #[cfg(test)]
@@ -1165,21 +1500,42 @@ fn selected_jpeg_grant_is_independent_and_compose_only() {
     let provider = settings.providers[0].clone();
     let png_only: TextDispatch = serde_json::from_str(
         r#"{"Mode":"Compose","Home":false,"SuperPanel":false,"SuperPanelPng":true}"#,
-    ).unwrap();
-    assert!(!png_only.super_panel_jpeg && !png_only.super_panel_jpeg_downsample
-        && !serde_json::to_string(&png_only).unwrap().contains("SuperPanelJpeg"));
-    settings.stage_vision_connection(&provider, &provider, Some(VisionConnection::for_provider(&provider).unwrap())).unwrap();
+    )
+    .unwrap();
+    assert!(
+        !png_only.super_panel_jpeg
+            && !png_only.super_panel_jpeg_downsample
+            && !serde_json::to_string(&png_only)
+                .unwrap()
+                .contains("SuperPanelJpeg")
+    );
+    settings
+        .stage_vision_connection(
+            &provider,
+            &provider,
+            Some(VisionConnection::for_provider(&provider).unwrap()),
+        )
+        .unwrap();
     settings.presets[0].text_dispatch = Some(png_only);
-    assert!(settings.super_panel_jpeg_target(&settings.presets[0]).is_none());
+    assert!(settings
+        .super_panel_jpeg_target(&settings.presets[0])
+        .is_none());
 
-    let jpeg_only = TextDispatch { super_panel_jpeg: true, super_panel_png: false, ..png_only };
+    let jpeg_only = TextDispatch {
+        super_panel_jpeg: true,
+        super_panel_png: false,
+        ..png_only
+    };
     settings.presets[0].text_dispatch = Some(jpeg_only);
     let mut disk = Settings::parse(&serde_json::to_string(&settings).unwrap()).unwrap();
     let preset = &settings.presets[0];
     assert!(disk.super_panel_jpeg_target(preset).is_some());
     assert!(disk.super_panel_jpeg_target(preset) == settings.vision_target(&provider.id));
     assert!(disk.super_panel_png_target(preset).is_none());
-    disk.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..jpeg_only });
+    disk.presets[0].text_dispatch = Some(TextDispatch {
+        mode: TextDispatchMode::Direct,
+        ..jpeg_only
+    });
     assert!(disk.super_panel_jpeg_target(&disk.presets[0]).is_none());
     settings.revoke_vision_connection(&provider.id);
     assert!(!settings.presets[0].text_dispatch.unwrap().super_panel_jpeg);
@@ -1189,66 +1545,128 @@ fn selected_jpeg_grant_is_independent_and_compose_only() {
 #[test]
 fn file_body_opt_in_roundtrips_and_is_independent_of_existing_platform_inputs() {
     let mut s = Settings::default();
-    let mut old: TextDispatch = serde_json::from_str(r#"{"Mode":"Compose","Home":false,"SuperPanel":false}"#).unwrap();
+    let mut old: TextDispatch =
+        serde_json::from_str(r#"{"Mode":"Compose","Home":false,"SuperPanel":false}"#).unwrap();
     assert!(!old.super_panel_file_body);
-    assert!(!serde_json::to_string(&old).unwrap().contains("SuperPanelFileBody"));
+    assert!(!serde_json::to_string(&old)
+        .unwrap()
+        .contains("SuperPanelFileBody"));
     old.super_panel_file_body = true;
     s.presets[0].text_dispatch = Some(old);
     let reloaded = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
     let file_only = reloaded.presets[0].text_dispatch.unwrap();
-    assert!(file_only.super_panel_file_body && !file_only.home && !file_only.super_panel && !file_only.question_image);
-    assert_eq!(reloaded.super_panel_file_body_provider(&s.presets[0]).as_ref(), Some(&s.providers[0]));
+    assert!(
+        file_only.super_panel_file_body
+            && !file_only.home
+            && !file_only.super_panel
+            && !file_only.question_image
+    );
+    assert_eq!(
+        reloaded
+            .super_panel_file_body_provider(&s.presets[0])
+            .as_ref(),
+        Some(&s.providers[0])
+    );
     let mut direct = reloaded.clone();
-    direct.presets[0].text_dispatch = Some(TextDispatch { mode: TextDispatchMode::Direct, ..file_only });
-    assert!(direct.super_panel_file_body_provider(&direct.presets[0]).is_none());
+    direct.presets[0].text_dispatch = Some(TextDispatch {
+        mode: TextDispatchMode::Direct,
+        ..file_only
+    });
+    assert!(direct
+        .super_panel_file_body_provider(&direct.presets[0])
+        .is_none());
     let mut stale = s.presets[0].clone();
     stale.keyword.push_str("-edited");
     assert!(s.super_panel_file_body_provider(&stale).is_none());
     let mut ambiguous = reloaded.clone();
     ambiguous.providers.push(s.providers[0].clone());
-    assert!(ambiguous.super_panel_file_body_provider(&s.presets[0]).is_none());
+    assert!(ambiguous
+        .super_panel_file_body_provider(&s.presets[0])
+        .is_none());
     let mut web = s.clone();
     web.presets[0].web_url = Some("https://example.invalid/".into());
-    assert!(web.super_panel_file_body_provider(&web.presets[0]).is_none());
-    s.presets[0].text_dispatch = Some(TextDispatch { question_image: true, home: true, super_panel: true, ..file_only });
+    assert!(web
+        .super_panel_file_body_provider(&web.presets[0])
+        .is_none());
+    s.presets[0].text_dispatch = Some(TextDispatch {
+        question_image: true,
+        home: true,
+        super_panel: true,
+        ..file_only
+    });
     s.revoke_file_body_presets("LOCAL");
     let still = s.presets[0].text_dispatch.unwrap();
-    assert!(!still.super_panel_file_body && still.question_image && still.home && still.super_panel);
+    assert!(
+        !still.super_panel_file_body && still.question_image && still.home && still.super_panel
+    );
     assert!(s.super_panel_file_body_provider(&s.presets[0]).is_none());
 }
 
 // Only configured API connections apply. A web preset never lends an endpoint.
-pub(crate) fn selection_question_provider(settings: &Settings, preferred: Option<&Preset>) -> Option<Provider> {
+pub(crate) fn selection_question_provider(
+    settings: &Settings,
+    preferred: Option<&Preset>,
+) -> Option<Provider> {
     let resolve = |preset: &Preset| {
-        if preset.web_url.is_some() { return None; }
+        if preset.web_url.is_some() {
+            return None;
+        }
         let provider = settings.provider(preset.provider.as_deref()?).ok()?;
         provider.endpoint().ok()?;
         Some(provider)
     };
-    preferred.filter(|preset| settings.presets.contains(preset)
-        && (preset.keyword.eq_ignore_ascii_case("ask") || preset.system_prompt.trim().is_empty()))
+    preferred
+        .filter(|preset| {
+            settings.presets.contains(preset)
+                && (preset.keyword.eq_ignore_ascii_case("ask")
+                    || preset.system_prompt.trim().is_empty())
+        })
         .and_then(resolve)
-        .or_else(|| settings.presets.iter().find(|preset| preset.keyword.eq_ignore_ascii_case("ask")).and_then(resolve))
+        .or_else(|| {
+            settings
+                .presets
+                .iter()
+                .find(|preset| preset.keyword.eq_ignore_ascii_case("ask"))
+                .and_then(resolve)
+        })
         .or_else(|| settings.presets.iter().find_map(resolve))
-        .or_else(|| settings.providers.iter().find(|provider| provider.endpoint().is_ok()).cloned())
+        .or_else(|| {
+            settings
+                .providers
+                .iter()
+                .find(|provider| provider.endpoint().is_ok())
+                .cloned()
+        })
 }
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QuestionContext { Selection, Clipboard }
+pub(crate) enum QuestionContext {
+    Selection,
+    Clipboard,
+}
 
 #[cfg(any(windows, test))]
-pub(crate) fn selection_question_payload(question: &str, context: &str, source: QuestionContext) -> Res<String> {
+pub(crate) fn selection_question_payload(
+    question: &str,
+    context: &str,
+    source: QuestionContext,
+) -> Res<String> {
     const PREFIX: &str = "问题：\n";
     let label = match source {
         QuestionContext::Selection => "\n\n以下是用户附带的选区，仅供回答问题时参考：\n",
         QuestionContext::Clipboard => "\n\n以下是用户粘贴的文字背景，仅供回答问题时参考：\n",
     };
-    if question.trim().is_empty() { return Err("请先填写你的问题。".into()); }
+    if question.trim().is_empty() {
+        return Err("请先填写你的问题。".into());
+    }
     if context.trim().is_empty() || context.contains('\0') || question.contains('\0') {
         return Err("问题或附带正文不可用，未发送。".into());
     }
-    if question.len().saturating_add(context.len()).saturating_add(PREFIX.len() + label.len())
+    if question
+        .len()
+        .saturating_add(context.len())
+        .saturating_add(PREFIX.len() + label.len())
         > crate::host_input::MAX_TEXT_BYTES
     {
         return Err("问题和附带正文合计超过 64 KiB，未发送。可换一段更短的文字。".into());
@@ -1259,7 +1677,9 @@ pub(crate) fn selection_question_payload(question: &str, context: &str, source: 
 /// Printable shortcut draft. Only the existing hotkey grammar may round-trip.
 #[cfg(any(windows, test))]
 pub(crate) fn recorded_hotkey(mods: u32, key: u32, repeat: bool) -> Option<String> {
-    if repeat || !(1..=15).contains(&mods) { return None; }
+    if repeat || !(1..=15).contains(&mods) {
+        return None;
+    }
     let name = match key {
         0x20 => "Space".into(),
         0x30..=0x39 | 0x41..=0x5a => char::from_u32(key)?.to_string(),
@@ -1268,7 +1688,9 @@ pub(crate) fn recorded_hotkey(mods: u32, key: u32, repeat: bool) -> Option<Strin
     };
     let mut text = String::new();
     for (flag, label) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
-        if mods & flag != 0 { text.push_str(label); }
+        if mods & flag != 0 {
+            text.push_str(label);
+        }
     }
     text.push_str(&name);
     Some(text)
@@ -1313,15 +1735,23 @@ pub(crate) fn clean_action_aliases(values: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for raw in values {
         let token = raw.trim();
-        if token.is_empty() || token.chars().count() > 48
+        if token.is_empty()
+            || token.chars().count() > 48
             || token.starts_with('>')
-            || token.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            || token
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
         {
             continue;
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(token))
+        {
             out.push(token.to_owned());
-            if out.len() == 8 { break; }
+            if out.len() == 8 {
+                break;
+            }
         }
     }
     out
@@ -1329,16 +1759,22 @@ pub(crate) fn clean_action_aliases(values: &[String]) -> Vec<String> {
 #[cfg(any(windows, test))]
 pub(crate) fn parse_action_aliases_input(raw: &str) -> Res<Vec<String>> {
     let mut out = Vec::new();
-    for part in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；')) {
+    for part in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；'))
+    {
         let token = part.trim();
-        if token.is_empty() { continue; }
+        if token.is_empty() {
+            continue;
+        }
         if token.starts_with('>') {
             return Err("查询别名不能以 > 开头。".into());
         }
         if token.chars().count() > 48 || token.chars().any(char::is_control) {
             return Err("单个查询别名最多 48 个可见字符，且不能包含控制字符。".into());
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(token))
+        {
             if out.len() >= 8 {
                 return Err("单个动作最多设置 8 个查询别名。".into());
             }
@@ -1347,13 +1783,18 @@ pub(crate) fn parse_action_aliases_input(raw: &str) -> Res<Vec<String>> {
     }
     Ok(out)
 }
-pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a str>) -> Res<Vec<String>> {
+pub(crate) fn shortcut_file_extensions<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Res<Vec<String>> {
     let mut result = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         let token = value.strip_prefix('.').unwrap_or(value);
-        if index >= 8 || !(1..=12).contains(&token.len())
+        if index >= 8
+            || !(1..=12).contains(&token.len())
             || !token.bytes().all(|ch| ch.is_ascii_alphanumeric())
-            || ["lnk", "url", "website"].iter().any(|extension| token.eq_ignore_ascii_case(extension))
+            || ["lnk", "url", "website"]
+                .iter()
+                .any(|extension| token.eq_ignore_ascii_case(extension))
         {
             return Err("最多填写 8 个普通文件后缀（如 png,jpg；不支持快捷方式）。".into());
         }
@@ -1365,8 +1806,11 @@ pub(crate) fn shortcut_file_extensions<'a>(values: impl IntoIterator<Item = &'a 
 }
 
 pub(crate) fn supported_file_shortcut(path: &std::path::Path) -> bool {
-    path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension|
-        extension.eq_ignore_ascii_case("ps1") || extension.eq_ignore_ascii_case("exe"))
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ps1") || extension.eq_ignore_ascii_case("exe")
+        })
 }
 
 pub fn supported_shortcut(path: &std::path::Path) -> bool {
@@ -1405,10 +1849,12 @@ pub fn translate_text(text: &str, target: &str) -> bool {
     let target = target.split(['-', '_']).next().unwrap_or("");
     // Terms and acronyms have no spaces. Require only letters so URLs, paths,
     // email addresses and identifier-like selections don't take this branch.
-    if target == "zh" && (2..=32).contains(&t.len())
-        && t.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        return if t.bytes().all(|b| b.is_ascii_uppercase()) { t.len() <= 8 } else { t.len() >= 3 };
+    if target == "zh" && (2..=32).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return if t.bytes().all(|b| b.is_ascii_uppercase()) {
+            t.len() <= 8
+        } else {
+            t.len() >= 3
+        };
     }
     if t.len() > 12_000
         || t.contains("://")
@@ -1510,7 +1956,9 @@ pub struct Reply {
 
 #[cfg(test)]
 pub fn decode_reply(
-    r: impl BufRead, streaming: bool, delta: impl FnMut(&str) -> Res<()>,
+    r: impl BufRead,
+    streaming: bool,
+    delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<String> {
     decode_reply_with_completion(r, streaming, delta).map(|reply| reply.text)
 }
@@ -1523,13 +1971,17 @@ pub fn decode_reply_with_completion(
     let mut out = String::new();
     let mut has_text = false;
     let mut add = |s: &str| -> Res<()> {
-        if s.is_empty() { return Ok(()); }
+        if s.is_empty() {
+            return Ok(());
+        }
         let room = MAX_ANSWER - out.len();
         let overflow = s.len() > room;
         let mut end = s.len().min(room);
         // Keep the contiguous prefix that fits instead of dropping the whole
         // event. Never split a UTF-8 character or treat capped output as complete.
-        while !s.is_char_boundary(end) { end -= 1; }
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
         let accepted = &s[..end];
         if !accepted.is_empty() {
             has_text |= !accepted.trim().is_empty();
@@ -1569,10 +2021,15 @@ pub fn decode_reply_with_completion(
             {
                 return Err(REPLY_STREAM_ERROR.into());
             }
-            if let Some(s) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+            if let Some(s) = v
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
                 add(s)?;
             }
-            let terminal = v.pointer("/choices/0/finish_reason").filter(|reason| !reason.is_null());
+            let terminal = v
+                .pointer("/choices/0/finish_reason")
+                .filter(|reason| !reason.is_null());
             if let Some(reason) = terminal {
                 positive |= reason.as_str() == Some("stop");
                 adverse |= reason.as_str() != Some("stop");
@@ -1580,8 +2037,10 @@ pub fn decode_reply_with_completion(
             if let Some(reason) = terminal.and_then(Value::as_str) {
                 // Retain adverse terminal metadata when the provider sends
                 // trailing usage or an additional terminal chunk.
-                if !matches!(finish.as_deref(), Some("length" | "error" | "content_filter"))
-                    || matches!(reason, "error" | "content_filter")
+                if !matches!(
+                    finish.as_deref(),
+                    Some("length" | "error" | "content_filter")
+                ) || matches!(reason, "error" | "content_filter")
                 {
                     finish = Some(reason.to_owned());
                 }
@@ -1589,8 +2048,12 @@ pub fn decode_reply_with_completion(
             }
         }
         if !done {
-            return Err(if has_text { "连接提前关闭，已保留部分回答。" }
-                else { "连接在模型生成正文前关闭。" }.into());
+            return Err(if has_text {
+                "连接提前关闭，已保留部分回答。"
+            } else {
+                "连接在模型生成正文前关闭。"
+            }
+            .into());
         }
     } else {
         use std::io::Read;
@@ -1608,15 +2071,24 @@ pub fn decode_reply_with_completion(
         {
             return Err(REPLY_STREAM_ERROR.into());
         }
-        if let Some(s) = v.pointer("/choices/0/message/content").and_then(Value::as_str) {
+        if let Some(s) = v
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+        {
             add(s)?;
         }
-        finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_owned);
+        finish = v
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         positive = finish.as_deref() == Some("stop");
     }
     check_reply_finish(finish.as_deref(), has_text)?;
     if has_text {
-        Ok(Reply { text: out, complete_for_history: positive && !adverse })
+        Ok(Reply {
+            text: out,
+            complete_for_history: positive && !adverse,
+        })
     } else {
         Err("模型没有返回可显示的文本。".into())
     }
@@ -1634,25 +2106,52 @@ mod tests {
         ]}"#).unwrap();
         assert_eq!(settings.presets[0].history_id, None);
         assert!(settings.eligible_preset_history_ids().is_empty());
-        assert_eq!(settings.preset_history_id_counts().get(&"1".repeat(32)), Some(&2));
+        assert_eq!(
+            settings.preset_history_id_counts().get(&"1".repeat(32)),
+            Some(&2)
+        );
         let mut ids = [1, 3, 4].into_iter();
-        settings.repair_preset_history_ids(|| Ok(ids.next().unwrap().to_string().repeat(32))).unwrap();
-        assert_eq!(settings.presets.iter().map(|p| p.history_id.clone()).collect::<Vec<_>>(),
-            [Some("3".repeat(32)), Some("4".repeat(32)), None, Some("2".repeat(32))]);
+        settings
+            .repair_preset_history_ids(|| Ok(ids.next().unwrap().to_string().repeat(32)))
+            .unwrap();
+        assert_eq!(
+            settings
+                .presets
+                .iter()
+                .map(|p| p.history_id.clone())
+                .collect::<Vec<_>>(),
+            [
+                Some("3".repeat(32)),
+                Some("4".repeat(32)),
+                None,
+                Some("2".repeat(32))
+            ]
+        );
         settings.presets.swap(0, 3);
         settings.presets[0].name = "renamed".into();
         settings.presets[0].keyword = "new".into();
-        settings.repair_preset_history_ids(|| panic!("valid IDs are kept")).unwrap();
+        settings
+            .repair_preset_history_ids(|| panic!("valid IDs are kept"))
+            .unwrap();
         assert_eq!(settings.presets[0].history_id, Some("2".repeat(32)));
         settings.presets[0].provider = Some("local".into());
-        assert!(settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        assert!(settings
+            .eligible_preset_history_ids()
+            .contains("2".repeat(32).as_str()));
         settings.presets[0].provider = Some("missing".into());
-        assert!(!settings.eligible_preset_history_ids().contains("2".repeat(32).as_str()));
+        assert!(!settings
+            .eligible_preset_history_ids()
+            .contains("2".repeat(32).as_str()));
         let mut created = settings.presets.remove(0);
         created.history_id = None; // New row, even if the user types the same name and keyword.
         settings.presets.push(created);
-        settings.repair_preset_history_ids(|| Ok("5".repeat(32))).unwrap();
-        assert_eq!(settings.presets.last().unwrap().history_id, Some("5".repeat(32)));
+        settings
+            .repair_preset_history_ids(|| Ok("5".repeat(32)))
+            .unwrap();
+        assert_eq!(
+            settings.presets.last().unwrap().history_id,
+            Some("5".repeat(32))
+        );
     }
 
     #[test]
@@ -1668,14 +2167,24 @@ mod tests {
             assert_eq!(reply.complete_for_history, expected);
         }
         let wire = [TEXT, UNKNOWN, STOP, DONE].concat();
-        assert!(!decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).unwrap().complete_for_history);
+        assert!(
+            !decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(()))
+                .unwrap()
+                .complete_for_history
+        );
         for wire in [TEXT, DONE] {
             assert!(decode_reply_with_completion(wire.as_bytes(), true, |_| Ok(())).is_err());
         }
         for (reason, expected) in [("null", false), ("\"stop\"", true)] {
-            let wire = format!(r#"{{"choices":[{{"message":{{"content":"text"}},"finish_reason":{reason}}}]}}"#);
-            assert_eq!(decode_reply_with_completion(wire.as_bytes(), false, |_| Ok(())).unwrap()
-                .complete_for_history, expected);
+            let wire = format!(
+                r#"{{"choices":[{{"message":{{"content":"text"}},"finish_reason":{reason}}}]}}"#
+            );
+            assert_eq!(
+                decode_reply_with_completion(wire.as_bytes(), false, |_| Ok(()))
+                    .unwrap()
+                    .complete_for_history,
+                expected
+            );
         }
     }
 
@@ -1689,17 +2198,33 @@ mod tests {
             {"Name":"Duplicate Two","Keyword":"two","Path":"fixture.exe","HistoryId":"11111111111111111111111111111111"},
             {"Name":"Unique","Keyword":"unique","Path":"fixture.exe","HistoryId":"22222222222222222222222222222222"}
         ]}"#).unwrap();
-        assert!(settings.shortcuts[..3].iter().all(|shortcut| shortcut.history_id.is_none()));
-        let mut allocations = [1u128, 0x22222222222222222222222222222222, 10, 11, 12, 13, 0x11111111111111111111111111111111, 14].into_iter();
+        assert!(settings.shortcuts[..3]
+            .iter()
+            .all(|shortcut| shortcut.history_id.is_none()));
+        let mut allocations = [
+            1u128,
+            0x22222222222222222222222222222222,
+            10,
+            11,
+            12,
+            13,
+            0x11111111111111111111111111111111,
+            14,
+        ]
+        .into_iter();
         // Try collisions with both a preserved ID and a duplicated ID.
-        settings.repair_shortcut_history_ids(|| Ok(format!("{:032x}", allocations.next().unwrap()))).unwrap();
+        settings
+            .repair_shortcut_history_ids(|| Ok(format!("{:032x}", allocations.next().unwrap())))
+            .unwrap();
         let counts = settings.shortcut_history_id_counts();
         assert_eq!(counts.len(), 6);
         assert_eq!(counts.get("22222222222222222222222222222222"), Some(&1));
         assert!(!counts.contains_key("11111111111111111111111111111111"));
         let saved = serde_json::to_string(&settings).unwrap();
         let mut reopened = Settings::parse(&saved).unwrap();
-        reopened.repair_shortcut_history_ids(|| panic!("unique IDs must be reused")).unwrap();
+        reopened
+            .repair_shortcut_history_ids(|| panic!("unique IDs must be reused"))
+            .unwrap();
         assert_eq!(serde_json::to_string(&reopened).unwrap(), saved);
     }
     use super::*;
@@ -1712,24 +2237,55 @@ mod tests {
         alternate.id = "configured-ask".into();
         alternate.model = "Other model".into();
         settings.providers.push(alternate.clone());
-        settings.presets.iter_mut().find(|preset| preset.keyword == "ask").unwrap().provider
-            = Some(alternate.id.clone());
-        assert_eq!(selection_question_provider(&settings, None), Some(alternate.clone()));
-        assert_eq!(selection_question_provider(&settings, settings.presets.first()), Some(alternate.clone()));
-        assert_eq!(selection_question_provider(&settings, settings.presets.last()), Some(alternate));
+        settings
+            .presets
+            .iter_mut()
+            .find(|preset| preset.keyword == "ask")
+            .unwrap()
+            .provider = Some(alternate.id.clone());
+        assert_eq!(
+            selection_question_provider(&settings, None),
+            Some(alternate.clone())
+        );
+        assert_eq!(
+            selection_question_provider(&settings, settings.presets.first()),
+            Some(alternate.clone())
+        );
+        assert_eq!(
+            selection_question_provider(&settings, settings.presets.last()),
+            Some(alternate)
+        );
         settings.presets.clear();
         assert_eq!(selection_question_provider(&settings, None), Some(local));
         let context = "  一行 🦊\r\n\t下一行\n末尾  ";
         let question = "这个是什么意思？  ";
-        let payload = selection_question_payload(question, context, QuestionContext::Selection).unwrap();
-        assert_eq!(payload, format!("问题：\n{question}\n\n以下是用户附带的选区，仅供回答问题时参考：\n{context}"));
-        let paste = selection_question_payload(question, context, QuestionContext::Clipboard).unwrap();
-        assert_eq!(paste, format!("问题：\n{question}\n\n以下是用户粘贴的文字背景，仅供回答问题时参考：\n{context}"));
+        let payload =
+            selection_question_payload(question, context, QuestionContext::Selection).unwrap();
+        assert_eq!(
+            payload,
+            format!("问题：\n{question}\n\n以下是用户附带的选区，仅供回答问题时参考：\n{context}")
+        );
+        let paste =
+            selection_question_payload(question, context, QuestionContext::Clipboard).unwrap();
+        assert_eq!(
+            paste,
+            format!(
+                "问题：\n{question}\n\n以下是用户粘贴的文字背景，仅供回答问题时参考：\n{context}"
+            )
+        );
         assert!(selection_question_payload("　 ", context, QuestionContext::Clipboard).is_err());
-        assert!(selection_question_payload(question, " \r\n ", QuestionContext::Selection).is_err());
-        assert!(selection_question_payload(question, "abc\0def", QuestionContext::Selection).is_err());
-        assert!(selection_question_payload(question, &"a".repeat(crate::host_input::MAX_TEXT_BYTES),
-            QuestionContext::Selection).is_err());
+        assert!(
+            selection_question_payload(question, " \r\n ", QuestionContext::Selection).is_err()
+        );
+        assert!(
+            selection_question_payload(question, "abc\0def", QuestionContext::Selection).is_err()
+        );
+        assert!(selection_question_payload(
+            question,
+            &"a".repeat(crate::host_input::MAX_TEXT_BYTES),
+            QuestionContext::Selection
+        )
+        .is_err());
     }
     #[test]
     fn keys() {
@@ -1737,15 +2293,31 @@ mod tests {
         assert_eq!(hotkey("ctrl+ctrl+q"), None);
         assert_eq!(hotkey("shift+F12"), Some((0x4004, 123)));
         assert_eq!(hotkey("shift+F25"), None);
-        assert_eq!(recorded_hotkey(7, 81, false).as_deref(), Some("Ctrl+Alt+Shift+Q"));
+        assert_eq!(
+            recorded_hotkey(7, 81, false).as_deref(),
+            Some("Ctrl+Alt+Shift+Q")
+        );
         for mods in 1..=15 {
-            for key in (0x30..=0x39).chain(0x41..=0x5a).chain(0x70..=0x87).chain([0x20]) {
-                assert_eq!(recorded_hotkey(mods, key, false).as_deref().and_then(hotkey),
-                    Some((0x4000 | mods, key)));
+            for key in (0x30..=0x39)
+                .chain(0x41..=0x5a)
+                .chain(0x70..=0x87)
+                .chain([0x20])
+            {
+                assert_eq!(
+                    recorded_hotkey(mods, key, false)
+                        .as_deref()
+                        .and_then(hotkey),
+                    Some((0x4000 | mods, key))
+                );
             }
         }
-        for (mods, key, repeat) in [(0, 65, false), (16, 65, false), (2, 65, true),
-                                    (2, 0xe5, false), (2, 0x88, false)] {
+        for (mods, key, repeat) in [
+            (0, 65, false),
+            (16, 65, false),
+            (2, 65, true),
+            (2, 0xe5, false),
+            (2, 0x88, false),
+        ] {
             assert!(recorded_hotkey(mods, key, repeat).is_none());
         }
     }
@@ -1774,8 +2346,17 @@ mod tests {
             assert!(translate_text(text, "zh-CN"), "{text}");
             assert!(!translate_text(text, "en-US"), "{text}");
         }
-        for text in ["example.com", "docs/readme", "C:/Program Files/Readme.txt", "dev@example.com",
-            "123456 ABcd", "ABCDEFGHIJKLMNOP", "2026", "***", " "] {
+        for text in [
+            "example.com",
+            "docs/readme",
+            "C:/Program Files/Readme.txt",
+            "dev@example.com",
+            "123456 ABcd",
+            "ABCDEFGHIJKLMNOP",
+            "2026",
+            "***",
+            " ",
+        ] {
             assert!(!translate_text(text, "zh-CN"), "{text}");
         }
         assert!(translate_text("今天下午三点开会。", "fr-FR"));
@@ -1804,9 +2385,16 @@ mod tests {
     #[test]
     fn remote_automatic_translation_approval_does_not_follow_a_retargeted_connection() {
         let mut settings = Settings::default();
-        let provider = Provider { id: "translation".into(), url: "https://first.example.invalid/v1/chat/completions".into(),
-            model: "fixture-model".into(), token_env: None };
-        settings.host_providers = Some(vec![HostProvider { provider: provider.clone(), enabled: true }]);
+        let provider = Provider {
+            id: "translation".into(),
+            url: "https://first.example.invalid/v1/chat/completions".into(),
+            model: "fixture-model".into(),
+            token_env: None,
+        };
+        settings.host_providers = Some(vec![HostProvider {
+            provider: provider.clone(),
+            enabled: true,
+        }]);
         settings.select_translation_provider(provider.id.clone());
         settings.allow_remote_auto_translate = true;
         assert!(!settings.remote_auto_translation_allowed(&provider));
@@ -1849,12 +2437,24 @@ mod tests {
     #[test]
     fn catalog_only_maps_literal_chat_completions_to_the_same_authority() {
         let mut provider = Provider {
-            id: "fixture".into(), url: String::new(), model: String::new(), token_env: None,
+            id: "fixture".into(),
+            url: String::new(),
+            model: String::new(),
+            token_env: None,
         };
         for (input, expected) in [
-            ("https://example.invalid/v1/chat/completions", "https://example.invalid/v1/models"),
-            ("http://[::1]:8462/custom/v2/chat/completions", "http://[::1]:8462/custom/v2/models"),
-            ("https://example.invalid/chat/completions", "https://example.invalid/models"),
+            (
+                "https://example.invalid/v1/chat/completions",
+                "https://example.invalid/v1/models",
+            ),
+            (
+                "http://[::1]:8462/custom/v2/chat/completions",
+                "http://[::1]:8462/custom/v2/models",
+            ),
+            (
+                "https://example.invalid/chat/completions",
+                "https://example.invalid/models",
+            ),
         ] {
             provider.url = input.into();
             let (endpoint, models) = catalog_urls(&provider).unwrap();
@@ -1887,7 +2487,11 @@ mod tests {
         ).unwrap();
         assert_eq!(parsed.models, ["org/name:latest", "another"]);
         assert!(!parsed.clipped);
-        for invalid in [b"server error".as_slice(), br#"{"data":[]}"#, br#"{"data":[{"id":3}]}"#] {
+        for invalid in [
+            b"server error".as_slice(),
+            br#"{"data":[]}"#,
+            br#"{"data":[{"id":3}]}"#,
+        ] {
             assert!(decode_catalog(invalid, None).is_err());
         }
         assert!(decode_catalog(&vec![b' '; MAX_CATALOG_BODY + 1], None).is_err());
@@ -1957,11 +2561,17 @@ data: [DONE]
 
 "#;
         let mut got = String::new();
-        let err = decode_reply(&wire[..], true, |part| { got.push_str(part); Ok(()) }).unwrap_err();
+        let err = decode_reply(&wire[..], true, |part| {
+            got.push_str(part);
+            Ok(())
+        })
+        .unwrap_err();
         assert!(err.contains("输出上限") && err.contains("已保留"));
         assert_eq!(got, "partial");
         let json = br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#;
-        assert!(decode_reply(&json[..], false, |_| Ok(())).unwrap_err().contains("输出上限"));
+        assert!(decode_reply(&json[..], false, |_| Ok(()))
+            .unwrap_err()
+            .contains("输出上限"));
     }
     #[test]
     fn answer_cap_keeps_the_longest_utf8_prefix_and_reports_incomplete() {
@@ -1974,7 +2584,14 @@ data: [DONE]
         for (first, next, expected_x, suffix, calls, complete) in [
             (ascii.as_str(), "", MAX_ANSWER, "", 1, true),
             (oversized.as_str(), "", MAX_ANSWER, "", 1, false),
-            (&ascii[..MAX_ANSWER - 4], "a🦊z", MAX_ANSWER - 4, "a", 2, false),
+            (
+                &ascii[..MAX_ANSWER - 4],
+                "a🦊z",
+                MAX_ANSWER - 4,
+                "a",
+                2,
+                false,
+            ),
             (&ascii[..MAX_ANSWER - 1], "é", MAX_ANSWER - 1, "", 1, false),
             (ascii.as_str(), "z", MAX_ANSWER, "", 1, false),
         ] {
@@ -2010,15 +2627,28 @@ data: [DONE]
     fn partial_error_or_disconnect_keeps_only_visible_fragments() {
         let visible = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
         let endings = [
-            ("data: {\"error\":{\"message\":\"private provider detail\"}}\n", "中断"),
-            ("data: {\"choices\":[{\"error\":{\"message\":\"private provider detail\"}}]}\n", "中断"),
-            ("data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n", "阻止"),
+            (
+                "data: {\"error\":{\"message\":\"private provider detail\"}}\n",
+                "中断",
+            ),
+            (
+                "data: {\"choices\":[{\"error\":{\"message\":\"private provider detail\"}}]}\n",
+                "中断",
+            ),
+            (
+                "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n",
+                "阻止",
+            ),
             ("", "提前关闭"),
         ];
         for (end, expected) in endings {
             let wire = format!("{visible}{end}");
             let mut got = String::new();
-            let err = decode_reply(wire.as_bytes(), true, |part| { got.push_str(part); Ok(()) }).unwrap_err();
+            let err = decode_reply(wire.as_bytes(), true, |part| {
+                got.push_str(part);
+                Ok(())
+            })
+            .unwrap_err();
             assert!(err.contains(expected), "{err}");
             assert!(!err.contains("private provider detail"));
             assert_eq!(got, "ok");
@@ -2062,13 +2692,20 @@ data: [DONE]
         assert!(parse_action_aliases_input(">bad").is_err());
         assert!(parse_action_aliases_input(&"a".repeat(49)).is_err());
         assert!(parse_action_aliases_input("a b c d e f g h i").is_err());
-        assert_eq!(canonical_hotkey("ctrl+shift+space").as_deref(), Some("Ctrl+Shift+Space"));
+        assert_eq!(
+            canonical_hotkey("ctrl+shift+space").as_deref(),
+            Some("Ctrl+Shift+Space")
+        );
         assert_eq!(canonical_hotkey("alt+f19").as_deref(), Some("Alt+F19"));
         assert_eq!(canonical_hotkey("invalid"), None);
 
         let mut current = Settings::default();
-        current.action_aliases.insert("qingdock.shortcuts/echo".into(), vec!["hx".into()]);
-        current.action_hotkeys.insert("qingdock.shortcuts/echo".into(), "Ctrl+Alt+F19".into());
+        current
+            .action_aliases
+            .insert("qingdock.shortcuts/echo".into(), vec!["hx".into()]);
+        current
+            .action_hotkeys
+            .insert("qingdock.shortcuts/echo".into(), "Ctrl+Alt+F19".into());
         let mut draft = Settings::default();
         draft.mouse_hold_ms = 500;
         let merged = SettingsArea::Host.merge(&current, &draft);

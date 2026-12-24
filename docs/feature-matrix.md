@@ -10,7 +10,7 @@
 |---|---|---|---|
 | 搜应用和插件动作：简称、拼音、列表／聚合都能选对 | P0 | 🔵 | 应用支持英文缩写、全拼、首字母及小鹤／微软／自然码；可匹配的应用和动作按适用的最近成功记录排序，固定项不能绕过筛选。待用实际安装的应用验证两种布局和真实输入法（L1）。[搜索](../rust/src/search.rs) · [候选](../rust/src/host_candidates.rs) |
 | Home 和 Pick 识别同一个插件动作 | P0 | 🟢 | **架构验收 H1，不是实机操作。** 同名不同包仍区分；同一声明在两个入口获得正确身份和载荷，停用后不再出现。[候选用例](../rust/src/host_candidates.rs) · [Windows 基线](https://github.com/ChinaYong/QingDock/actions/runs/50328061603) |
-| 超级面板：先划词，移开指针，长按后点一次就处理 | P0 | 🟡 | 用户报告呼出面板后经常无法识别选区，ChatGPT Web 是其中一个场景。当前基线待复现，故障环节待定位。P4 分别验页面正文、输入框和两种呼出方式，记事本与 Tabbit 普通页作对照。[捕获](../rust/src/native.rs) · [首击](../rust/src/pick_click.rs) |
+| 超级面板：先划词，移开指针，长按后点一次就处理 | P0 | 🟡 | smoke 的 `host_foreground`、`panel_ready` 和 command 前置故障已修复，IA2 捕获优先查询 IA2 服务接口并保留兼容回退。Tabbit 已确认 ChatGPT Web 输入框的完整选区，真实热键能把 QingDock 置前，但当前 CUA 无法观察自绘面板，真实选区捕获和两种呼出方式仍未闭环。继续以正文、输入框、记事本和 Tabbit 普通页完成 P4。[捕获](../rust/src/native.rs) · [首击](../rust/src/pick_click.rs) |
 | 超级面板：区分已确认无选与只读到了空值 | P0 | 🟢 | **托管原生分流**：前者进快捷菜单，后者提示重选；临时复制开、关均验证。迟到回包、实机来源不在这行。[Windows #557](https://github.com/ChinaYong/QingDock/actions/runs/50467092612/job/155719573390) |
 | Explorer：在当前标签混选文件和目录，一击复制整组路径 | P0 | 🔵 | 宿主取活动视图，通用复制保留顺序；文件专用动作不能跳过目录。还缺真实多标签、带点目录、物理首击、外点及前台归属组合（P3）。[Shell](../rust/src/explorer_selection.rs) · [整组筛选](../rust/src/host_candidates.rs) |
 | Home：明确粘贴文本、图片像素或一组路径，不偷换对象 | P0 | 🔵 | 无法读到完整文件组时拒收并提示重试，保留原对象和筛选。规则测试覆盖不可读、不完整和超限；早期托管夹具覆盖拒收与合法重试。真实 Explorer 来源待验（O1）。[读取规则](../rust/src/host_clipboard.rs) · [托管证据](roadmap.md#哪些有证据) |
@@ -28,7 +28,7 @@
 | 从 Home 输入或 Pick 划词，先看带上下文的草稿；也可明确选直发 | P0 | 🔵 | 两种模式已分开；草稿未发可修改。需用同一预设分别走两个入口，观察草稿零请求、确认直发仅一次、目标与正文正确（A1）。[提问策略](../rust/src/anywhere_question.rs) · [调度](../rust/src/anywhere_integration.rs) |
 | 提问时带真的图片，或带一个 TXT/MD 文件正文 | P0 | 🔵 | Home 有显式图文草稿，Pick 对单个支持的图片／文本文件提供相应动作；只在连接和预设许可范围内提交。回环请求能证明载荷形状，不能证明真实模型正确回答或覆盖真实 Explorer。[Home](../rust/src/home_vision_acquire.rs) · [Pick](../rust/src/pick_file_question.rs) · [传输](../rust/src/network.rs) |
 | 看完整回复、取消、区分部分与成功；复制、保存或返回 | P0 | 🔵 | 独立编辑页提供这些操作；需从两个入口实走一遍，换草稿或取消后不显示旧请求为本次成功。不是历史聊天管理。[回复窗口](../rust/src/anywhere_question_window.rs) |
-| 配一次翻译连接，从 Home 或 Pick 翻译；按需重看结果而不重发 | P1 | 🔵 | 有 `>fy` 和选区翻译；同源已确认无选时可重开合格译文。需分别验证未绑定、正常结果和返回，不默选其他连接。[候选](../rust/src/host_candidates.rs) · [使用方法](guide.md) |
+| 配一次翻译连接，从 Home 或 Pick 翻译；按需重看结果而不重发 | P1 | 🔵 | 有 `>fy`、选区翻译和自动 Pick 展示的合成证据；同源已确认无选时可重开合格译文。ChatGPT Web 真实选区尚未观察到回环请求，仍需验证未绑定、正常结果、授权拒绝、旧译文清理和返回，不默选其他连接。[候选](../rust/src/host_candidates.rs) · [使用方法](guide.md) |
 
 ## 快捷指令：从配置自己的动作到拿到结果
 

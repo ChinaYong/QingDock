@@ -30,7 +30,11 @@ pub struct Gesture {
 
 impl Gesture {
     pub fn down(&mut self, hit: Option<RowKey>, point: Point, tick_ms: u32) {
-        self.down = hit.map(|row| ButtonDown { row, point, tick: tick_ms });
+        self.down = hit.map(|row| ButtonDown {
+            row,
+            point,
+            tick: tick_ms,
+        });
     }
 
     pub fn is_pressed(&self) -> bool {
@@ -50,7 +54,10 @@ impl Gesture {
     }
 
     pub fn moved(&mut self, point: Point, drag_max: Offsets) {
-        if self.down.is_some_and(|press| !near(press.point, point, drag_max)) {
+        if self
+            .down
+            .is_some_and(|press| !near(press.point, point, drag_max))
+        {
             self.cancel();
         }
     }
@@ -77,10 +84,12 @@ impl Gesture {
         // The fallback also covers list classes where a second WM_LBUTTONDOWN
         // arrives instead of WM_LBUTTONDBLCLK. Compare screen location rather
         // than row ID: the first click may have changed what's below the mouse.
-        if double_click_ms != 0 && self.accepted.is_some_and(|first| {
-            press.tick.wrapping_sub(first.tick) <= double_click_ms
-                && near(first.point, press.point, double_click_max)
-        }) {
+        if double_click_ms != 0
+            && self.accepted.is_some_and(|first| {
+                press.tick.wrapping_sub(first.tick) <= double_click_ms
+                    && near(first.point, press.point, double_click_max)
+            })
+        {
             self.accepted = None;
             return None;
         }
@@ -97,10 +106,26 @@ fn near(a: Point, b: Point, max: Offsets) -> bool {
 mod tests {
     use super::*;
 
-    const ROW: RowKey = RowKey { session: 1, generation: 4, index: 2 };
-    const OTHER_ROW: RowKey = RowKey { session: 1, generation: 4, index: 3 };
-    const REPLACED: RowKey = RowKey { session: 1, generation: 5, index: 2 };
-    const NEXT_SESSION: RowKey = RowKey { session: 2, generation: 4, index: 2 };
+    const ROW: RowKey = RowKey {
+        session: 1,
+        generation: 4,
+        index: 2,
+    };
+    const OTHER_ROW: RowKey = RowKey {
+        session: 1,
+        generation: 4,
+        index: 3,
+    };
+    const REPLACED: RowKey = RowKey {
+        session: 1,
+        generation: 5,
+        index: 2,
+    };
+    const NEXT_SESSION: RowKey = RowKey {
+        session: 2,
+        generation: 4,
+        index: 2,
+    };
     const A: Point = (-120, 41);
     const DRAG: Offsets = (4, 4);
     const DOUBLE: Offsets = (2, 2);
@@ -125,7 +150,11 @@ mod tests {
     #[test]
     fn blank_and_cross_row_clicks_do_not_activate() {
         let mut g = Gesture::default();
-        for (a, b) in [(None, Some(ROW)), (Some(ROW), None), (Some(ROW), Some(OTHER_ROW))] {
+        for (a, b) in [
+            (None, Some(ROW)),
+            (Some(ROW), None),
+            (Some(ROW), Some(OTHER_ROW)),
+        ] {
             g.down(a, A, 20);
             assert_eq!(up(&mut g, b, A, 21), None);
         }

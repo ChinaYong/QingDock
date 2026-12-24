@@ -109,7 +109,10 @@ mod tests {
             Some(Err(()))
         );
         let path = r"C:\我的 包\示例";
-        assert_eq!(parse(&["--check-plugin-folder", path]), Some(Ok(path.into())));
+        assert_eq!(
+            parse(&["--check-plugin-folder", path]),
+            Some(Ok(path.into()))
+        );
     }
 
     #[test]

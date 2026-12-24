@@ -32,7 +32,10 @@ impl Rgba {
     }
 
     pub(crate) fn with_alpha(self, a: f32) -> Self {
-        Self { a: a.clamp(0.0, 1.0), ..self }
+        Self {
+            a: a.clamp(0.0, 1.0),
+            ..self
+        }
     }
 
     /// Mix `self` over `base` by `weight` (`0.0` = all `base`, `1.0` = all `self`).
@@ -59,7 +62,11 @@ impl Rgba {
     pub(crate) fn relative_luminance(self) -> f64 {
         let lin = |c: f32| {
             let s = c.clamp(0.0, 1.0) as f64;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
     }
@@ -160,11 +167,19 @@ impl UiTokens {
     };
 
     pub(crate) const fn from_dark(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+        if dark {
+            Self::DARK
+        } else {
+            Self::LIGHT
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn resolve(choice: ThemeChoice, high_contrast: bool, system_light: bool) -> Option<Self> {
+    pub(crate) fn resolve(
+        choice: ThemeChoice,
+        high_contrast: bool,
+        system_light: bool,
+    ) -> Option<Self> {
         if high_contrast {
             return None;
         }
@@ -208,9 +223,15 @@ impl RectF {
         Self { x, y, w, h }
     }
 
-    pub(crate) fn right(self) -> f32 { self.x + self.w }
-    pub(crate) fn bottom(self) -> f32 { self.y + self.h }
-    pub(crate) fn is_empty(self) -> bool { self.w <= 0.0 || self.h <= 0.0 }
+    pub(crate) fn right(self) -> f32 {
+        self.x + self.w
+    }
+    pub(crate) fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+    pub(crate) fn is_empty(self) -> bool {
+        self.w <= 0.0 || self.h <= 0.0
+    }
 
     pub(crate) fn inset(self, dx: f32, dy: f32) -> Self {
         Self {
@@ -230,17 +251,41 @@ mod tests {
     fn fluent_tokens_meet_wcag_contrast_in_both_themes() {
         for tokens in [UiTokens::LIGHT, UiTokens::DARK] {
             for surface in [tokens.bg, tokens.paper, tokens.surface, tokens.selection] {
-                assert!(tokens.ink.contrast_ratio(surface) >= 4.5, "ink contrast failed");
-                assert!(tokens.muted.contrast_ratio(surface) >= 4.5, "muted contrast failed");
-                assert!(tokens.blue.contrast_ratio(surface) >= 3.0, "blue contrast failed");
+                assert!(
+                    tokens.ink.contrast_ratio(surface) >= 4.5,
+                    "ink contrast failed"
+                );
+                assert!(
+                    tokens.muted.contrast_ratio(surface) >= 4.5,
+                    "muted contrast failed"
+                );
+                assert!(
+                    tokens.blue.contrast_ratio(surface) >= 3.0,
+                    "blue contrast failed"
+                );
             }
-            for tone in [IconTone::Blue, IconTone::Violet, IconTone::Green, IconTone::Orange, IconTone::Neutral] {
+            for tone in [
+                IconTone::Blue,
+                IconTone::Violet,
+                IconTone::Green,
+                IconTone::Orange,
+                IconTone::Neutral,
+            ] {
                 let (fg, bg) = tokens.tone_colors(tone);
-                assert!(fg.contrast_ratio(bg) >= 3.0, "tone {tone:?} contrast failed");
+                assert!(
+                    fg.contrast_ratio(bg) >= 3.0,
+                    "tone {tone:?} contrast failed"
+                );
             }
         }
         assert!(UiTokens::resolve(ThemeChoice::Dark, true, false).is_none());
-        assert_eq!(UiTokens::resolve(ThemeChoice::System, false, true), Some(UiTokens::LIGHT));
-        assert_eq!(UiTokens::resolve(ThemeChoice::System, false, false), Some(UiTokens::DARK));
+        assert_eq!(
+            UiTokens::resolve(ThemeChoice::System, false, true),
+            Some(UiTokens::LIGHT)
+        );
+        assert_eq!(
+            UiTokens::resolve(ThemeChoice::System, false, false),
+            Some(UiTokens::DARK)
+        );
     }
 }

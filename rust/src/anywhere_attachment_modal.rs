@@ -10,7 +10,11 @@ use windows_sys::Win32::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase { Ready, Disabled, Reenabled }
+enum Phase {
+    Ready,
+    Disabled,
+    Reenabled,
+}
 
 #[derive(Clone, Copy)]
 struct Watch {
@@ -30,23 +34,35 @@ thread_local! {
 }
 
 unsafe fn owned_message_box(watch: Watch, target: HWND) -> bool {
-    if target.is_null() || GetWindow(target, GW_OWNER) != watch.owner
+    if target.is_null()
+        || GetWindow(target, GW_OWNER) != watch.owner
         || GetWindowThreadProcessId(target, null_mut()) != GetCurrentThreadId()
-    { return false; }
+    {
+        return false;
+    }
     let mut class = [0u16; 16];
     if GetClassNameW(target, class.as_mut_ptr(), class.len() as i32) != 6
         || !class[..6].iter().copied().eq("#32770".encode_utf16())
-    { return false; }
+    {
+        return false;
+    }
     let mut caption = [0u16; 96];
     let len = GetWindowTextW(target, caption.as_mut_ptr(), caption.len() as i32);
-    len > 0 && len < (caption.len() - 1) as i32
-        && caption[..len as usize].iter().copied().eq(watch.caption.encode_utf16())
+    len > 0
+        && len < (caption.len() - 1) as i32
+        && caption[..len as usize]
+            .iter()
+            .copied()
+            .eq(watch.caption.encode_utf16())
 }
 
 unsafe extern "system" fn watch_modal(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && l != 0 {
         let event = &*(l as *const CWPSTRUCT);
-        if matches!(event.message, WM_ACTIVATE | WM_ACTIVATEAPP | WM_ENABLE | WM_NCDESTROY) {
+        if matches!(
+            event.message,
+            WM_ACTIVATE | WM_ACTIVATEAPP | WM_ENABLE | WM_NCDESTROY
+        ) {
             WATCH.with(|slot| observe_message(slot, event));
         }
     }
@@ -54,7 +70,9 @@ unsafe extern "system" fn watch_modal(code: i32, w: WPARAM, l: LPARAM) -> LRESUL
 }
 
 unsafe fn observe_message(slot: &Cell<Option<Watch>>, event: &CWPSTRUCT) {
-    let Some(mut watch) = slot.get() else { return; };
+    let Some(mut watch) = slot.get() else {
+        return;
+    };
     let hwnd = event.hwnd;
     let activating = event.wParam as u16 != WA_INACTIVE as u16;
     let relevant = match event.message {
@@ -64,7 +82,9 @@ unsafe fn observe_message(slot: &Cell<Option<Watch>>, event: &CWPSTRUCT) {
         WM_NCDESTROY => hwnd == watch.owner || hwnd == watch.source || hwnd == watch.dialog,
         _ => false,
     };
-    if !relevant || watch.invalid { return; }
+    if !relevant || watch.invalid {
+        return;
+    }
     // Same-process GetWindowTextW sends WM_GETTEXT synchronously. A genuine
     // reentrant transition cannot be overwritten by an older local copy.
     if watch.probing {
@@ -75,7 +95,11 @@ unsafe fn observe_message(slot: &Cell<Option<Watch>>, event: &CWPSTRUCT) {
     match event.message {
         WM_ENABLE => {
             let enabled = event.wParam != 0;
-            match (watch.phase, (IsWindowEnabled(hwnd) != 0) == enabled, enabled) {
+            match (
+                watch.phase,
+                (IsWindowEnabled(hwnd) != 0) == enabled,
+                enabled,
+            ) {
                 (Phase::Ready, true, false) => watch.phase = Phase::Disabled,
                 (Phase::Disabled, true, true) => watch.phase = Phase::Reenabled,
                 _ => watch.invalid = true,
@@ -91,19 +115,31 @@ unsafe fn observe_message(slot: &Cell<Option<Watch>>, event: &CWPSTRUCT) {
             }
         }
         WM_ACTIVATE if hwnd == watch.owner => {
-            if watch.phase != Phase::Reenabled || watch.dialog.is_null() { watch.invalid = true; }
+            if watch.phase != Phase::Reenabled || watch.dialog.is_null() {
+                watch.invalid = true;
+            }
         }
         WM_ACTIVATE if hwnd == watch.dialog && !watch.destroyed => {}
         WM_ACTIVATE if watch.phase == Phase::Disabled && watch.dialog.is_null() => {
             watch.probing = true;
             slot.set(Some(watch));
             let exact = owned_message_box(watch, hwnd);
-            let Some(mut latest) = slot.get() else { return; };
-            if !latest.probing || latest.owner != watch.owner || latest.source != watch.source
-                || latest.phase != Phase::Disabled || !latest.dialog.is_null() || !exact
-            { latest.invalid = true; }
+            let Some(mut latest) = slot.get() else {
+                return;
+            };
+            if !latest.probing
+                || latest.owner != watch.owner
+                || latest.source != watch.source
+                || latest.phase != Phase::Disabled
+                || !latest.dialog.is_null()
+                || !exact
+            {
+                latest.invalid = true;
+            }
             latest.probing = false;
-            if !latest.invalid { latest.dialog = hwnd; }
+            if !latest.invalid {
+                latest.dialog = hwnd;
+            }
             slot.set(Some(latest));
             return;
         }
@@ -116,7 +152,9 @@ unsafe fn observe_message(slot: &Cell<Option<Watch>>, event: &CWPSTRUCT) {
 struct Active(HHOOK);
 impl Active {
     fn unhook(&mut self) -> bool {
-        if self.0.is_null() { return true; }
+        if self.0.is_null() {
+            return true;
+        }
         if unsafe { UnhookWindowsHookEx(self.0) } == 0 {
             // Never let a possibly leftover callback join a future witness.
             POISONED.with(|poisoned| poisoned.set(true));
@@ -134,27 +172,62 @@ impl Drop for Active {
 }
 
 pub(super) fn observe(
-    owner: HWND, source: HWND, caption: &'static str, dialog: impl FnOnce() -> bool,
+    owner: HWND,
+    source: HWND,
+    caption: &'static str,
+    dialog: impl FnOnce() -> bool,
 ) -> (bool, bool, &'static str) {
-    if WATCH.with(|slot| slot.get().is_some()) { return (false, false, "nested_observer"); }
-    let hook = if POISONED.with(Cell::get) { null_mut() }
-        else { unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(watch_modal), null_mut(), GetCurrentThreadId()) } };
+    if WATCH.with(|slot| slot.get().is_some()) {
+        return (false, false, "nested_observer");
+    }
+    let hook = if POISONED.with(Cell::get) {
+        null_mut()
+    } else {
+        unsafe {
+            SetWindowsHookExW(
+                WH_CALLWNDPROC,
+                Some(watch_modal),
+                null_mut(),
+                GetCurrentThreadId(),
+            )
+        }
+    };
     // Failure is not an error in the old exact-child path. The caller may
     // use this IDOK under the original focus check but cannot restore focus.
-    if hook.is_null() { return (dialog(), false, "observer_unavailable"); }
+    if hook.is_null() {
+        return (dialog(), false, "observer_unavailable");
+    }
     let mut active = Active(hook);
-    WATCH.with(|slot| slot.set(Some(Watch {
-        owner, source, caption, phase: Phase::Ready, dialog: null_mut(), destroyed: false,
-        probing: false, invalid: false,
-    })));
+    WATCH.with(|slot| {
+        slot.set(Some(Watch {
+            owner,
+            source,
+            caption,
+            phase: Phase::Ready,
+            dialog: null_mut(),
+            destroyed: false,
+            probing: false,
+            invalid: false,
+        }))
+    });
     let approved = dialog();
     let removed = active.unhook();
-    let Some(witness) = WATCH.with(Cell::get) else { return (approved, false, "missing_observer"); };
-    let stage = if !removed { "hook_cleanup_failed" }
-        else if witness.invalid || witness.probing { "unexpected_activation" }
-        else if witness.phase != Phase::Reenabled || unsafe { IsWindowEnabled(owner) } == 0 { "owner_not_reenabled" }
-        else if witness.dialog.is_null() || !witness.destroyed || unsafe { IsWindow(witness.dialog) } != 0
-            { "owned_dialog_not_closed" }
-        else { "exact_roundtrip" };
+    let Some(witness) = WATCH.with(Cell::get) else {
+        return (approved, false, "missing_observer");
+    };
+    let stage = if !removed {
+        "hook_cleanup_failed"
+    } else if witness.invalid || witness.probing {
+        "unexpected_activation"
+    } else if witness.phase != Phase::Reenabled || unsafe { IsWindowEnabled(owner) } == 0 {
+        "owner_not_reenabled"
+    } else if witness.dialog.is_null()
+        || !witness.destroyed
+        || unsafe { IsWindow(witness.dialog) } != 0
+    {
+        "owned_dialog_not_closed"
+    } else {
+        "exact_roundtrip"
+    };
     (approved, stage == "exact_roundtrip", stage)
 }

@@ -1,7 +1,10 @@
 //! Opt-in Explorer contract probe for a disposable interactive Windows desktop.
 
 use super::*;
-use crate::{core::Settings, plugins::{Registry, COPY_FILE_STEMS}};
+use crate::{
+    core::Settings,
+    plugins::{Registry, COPY_FILE_STEMS},
+};
 use std::{
     fs,
     io::{self, Write},
@@ -29,7 +32,11 @@ fn owned_view(root: HWND, focus: ViewFocus, expected: &Path) -> Option<HWND> {
         if folder.GetCount().ok()? != 1 {
             return None;
         }
-        let text = folder.GetItemAt(0).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = folder
+            .GetItemAt(0)
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
         if text.is_null() {
             return None;
         }
@@ -45,12 +52,18 @@ fn prepare(step: &str) {
     print!("Press Enter here, then complete the step in Explorer within 8 seconds: ");
     io::stdout().flush().unwrap();
     let mut ready = String::new();
-    assert_ne!(io::stdin().read_line(&mut ready).unwrap(), 0, "interactive console input required");
+    assert_ne!(
+        io::stdin().read_line(&mut ready).unwrap(),
+        0,
+        "interactive console input required"
+    );
     std::thread::sleep(Duration::from_secs(8));
 }
 
 fn expect_items(
-    selected: ExplorerFiles, folder: &Path, expected: &[(&str, &[ShellItemKind])],
+    selected: ExplorerFiles,
+    folder: &Path,
+    expected: &[(&str, &[ShellItemKind])],
     registry: &Registry,
 ) {
     let ExplorerFiles::Files { input, kinds } = selected else {
@@ -60,9 +73,15 @@ fn expect_items(
     assert_eq!(paths.len(), expected.len(), "incomplete or extra selection");
     assert_eq!(kinds.len(), paths.len());
     for (name, allowed) in expected {
-        let index = paths.iter().position(|p| *p == folder.join(name))
+        let index = paths
+            .iter()
+            .position(|p| *p == folder.join(name))
             .unwrap_or_else(|| panic!("missing fixture item {name}"));
-        assert!(allowed.contains(&kinds[index]), "unexpected kind {:?} for {name}", kinds[index]);
+        assert!(
+            allowed.contains(&kinds[index]),
+            "unexpected kind {:?} for {name}",
+            kinds[index]
+        );
     }
     let hits = registry.query_pick(&input, &kinds);
     assert!(hits.iter().any(|hit| hit.id == "core/object/copy-paths"));
@@ -99,17 +118,30 @@ fn foreground_explorer_owned_fixture() {
     // placeholders intact; they test filename/Shell routes, not image decode.
     const OFFLINE_PNG: &str = "offline-summary-2x1.png";
     let offline_png = a.join(OFFLINE_PNG);
-    fs::OpenOptions::new().write(true).create_new(true).open(&offline_png).unwrap()
-        .write_all(crate::anywhere_wic::PNG_FIXTURE).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&offline_png)
+        .unwrap()
+        .write_all(crate::anywhere_wic::PNG_FIXTURE)
+        .unwrap();
     fs::write(b.join("other-tab.txt"), b"owned fixture").unwrap();
     let mut zip = [0; 22];
     zip[..4].copy_from_slice(b"PK\x05\x06");
     fs::write(a.join("archive.zip"), zip).unwrap();
     let registry = Registry::load(&Settings::default(), &fixture.0, &fixture.0);
 
-    println!("Use one Explorer window with these two tabs.\nA: {}\nB: {}", a.display(), b.display());
-    println!("Use only these test folders. Cancel the F2 edit with Esc after the last observation.");
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
+    println!(
+        "Use one Explorer window with these two tabs.\nA: {}\nB: {}",
+        a.display(),
+        b.display()
+    );
+    println!(
+        "Use only these test folders. Cancel the F2 edit with Esc after the last observation."
+    );
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
     let _apartment = Apartment;
     let mut window = None;
     let cases: &[(&str, &Path, Option<&[(&str, &[ShellItemKind])]>)] = &[
@@ -131,9 +163,17 @@ fn foreground_explorer_owned_fixture() {
     for &(step, folder, expected) in cases {
         prepare(step);
         let foreground = unsafe { GetForegroundWindow() };
-        assert!(is_file_explorer(foreground), "{step}: Explorer must be in front");
-        assert_eq!(*window.get_or_insert(foreground), foreground, "{step}: use tabs in the same Explorer window");
-        let focus = view_focus(foreground).unwrap_or_else(|| panic!("{step}: no stable Explorer focus"));
+        assert!(
+            is_file_explorer(foreground),
+            "{step}: Explorer must be in front"
+        );
+        assert_eq!(
+            *window.get_or_insert(foreground),
+            foreground,
+            "{step}: use tabs in the same Explorer window"
+        );
+        let focus =
+            view_focus(foreground).unwrap_or_else(|| panic!("{step}: no stable Explorer focus"));
         let view = owned_view(foreground, focus, folder)
             .unwrap_or_else(|| panic!("{step}: could not confirm the expected active fixture tab"));
         let sequence = unsafe { GetClipboardSequenceNumber() };
@@ -143,24 +183,47 @@ fn foreground_explorer_owned_fixture() {
             let ExplorerFiles::Files { input, kinds } = &selected else {
                 panic!("the owned offline sample must be a file selection");
             };
-            let Some([path]) = input.as_files() else { panic!("expected one file, not a subset"); };
-            assert_eq!(path.as_os_str(), offline_png.as_os_str(), "unexpected fixture file");
+            let Some([path]) = input.as_files() else {
+                panic!("expected one file, not a subset");
+            };
+            assert_eq!(
+                path.as_os_str(),
+                offline_png.as_os_str(),
+                "unexpected fixture file"
+            );
             assert_eq!(kinds.as_slice(), &[File]);
             let read_source = ExplorerReadSource {
-                root: foreground as usize, focus: focus.hwnd as usize,
-                process: focus.process, thread: focus.thread, original_view: Some(view as usize),
+                root: foreground as usize,
+                focus: focus.hwnd as usize,
+                process: focus.process,
+                thread: focus.thread,
+                original_view: Some(view as usize),
             };
-            let result = read_explicit_image_summary(read_source, input, kinds, FileReadKind::Png,
-                std::time::Instant::now(), &AtomicBool::new(false), || true)
-                .expect("read only the owned exact Explorer selection through the real local sink");
+            let result = read_explicit_image_summary(
+                read_source,
+                input,
+                kinds,
+                FileReadKind::Png,
+                std::time::Instant::now(),
+                &AtomicBool::new(false),
+                || true,
+            )
+            .expect("read only the owned exact Explorer selection through the real local sink");
             let FileAttachment::OfflineImageSummary(summary) = result else {
                 panic!("fixture returned something other than an offline summary");
             };
             let report = summary.report();
             assert!(report.contains("图片 2×1 · 统计 2 个像素"));
-            assert!(report.contains("可见平均色 #C08D9E") && report.contains("含透明像素") && report.contains("仅本地"));
-            assert_eq!(fs::read(&offline_png).unwrap().as_slice(), crate::anywhere_wic::PNG_FIXTURE,
-                "offline inspection changed the owned source bytes");
+            assert!(
+                report.contains("可见平均色 #C08D9E")
+                    && report.contains("含透明像素")
+                    && report.contains("仅本地")
+            );
+            assert_eq!(
+                fs::read(&offline_png).unwrap().as_slice(),
+                crate::anywhere_wic::PNG_FIXTURE,
+                "offline inspection changed the owned source bytes"
+            );
             // The common check below also asserts the clipboard sequence.
         }
         match expected {
@@ -169,22 +232,39 @@ fn foreground_explorer_owned_fixture() {
             None => match selected {
                 ExplorerFiles::TextFocus(editor) => {
                     let cancel = AtomicBool::new(false);
-                    let text = crate::native::selection_at_focus(foreground as usize, 0, editor, &cancel);
+                    let text =
+                        crate::native::selection_at_focus(foreground as usize, 0, editor, &cancel);
                     match text {
                         Ok(Some(text)) => {
                             assert!(text == "photo", "F2 text differs from the fixture stem");
                             println!("F2: exact fixture text confirmed");
                         }
-                        _ => println!("F2: text route confirmed; UIA did not return the fixture text"),
+                        _ => println!(
+                            "F2: text route confirmed; UIA did not return the fixture text"
+                        ),
                     }
                 }
-                ExplorerFiles::Unavailable => println!("F2: editor unavailable; no file input returned"),
+                ExplorerFiles::Unavailable => {
+                    println!("F2: editor unavailable; no file input returned")
+                }
                 _ => panic!("F2 did not isolate the editor from the file selection"),
             },
         }
-        assert_eq!(capture(foreground, 0), ExplorerFiles::Unavailable, "{step}: stale focus");
-        assert_eq!(owned_view(foreground, focus, folder), Some(view), "{step}: source/focus changed");
-        assert_eq!(unsafe { GetClipboardSequenceNumber() }, sequence, "{step}: clipboard sequence changed");
+        assert_eq!(
+            capture(foreground, 0),
+            ExplorerFiles::Unavailable,
+            "{step}: stale focus"
+        );
+        assert_eq!(
+            owned_view(foreground, focus, folder),
+            Some(view),
+            "{step}: source/focus changed"
+        );
+        assert_eq!(
+            unsafe { GetClipboardSequenceNumber() },
+            sequence,
+            "{step}: clipboard sequence changed"
+        );
         println!("Checked: {step}");
     }
 }

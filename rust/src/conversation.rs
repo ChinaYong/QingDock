@@ -54,7 +54,9 @@ impl Conversation {
         self.last_incomplete.is_some()
     }
     pub fn incomplete_reason(&self) -> Option<&str> {
-        self.last_incomplete.as_ref().map(|answer| answer.reason.as_str())
+        self.last_incomplete
+            .as_ref()
+            .map(|answer| answer.reason.as_str())
     }
     pub fn quick_display(&self) -> Cow<'_, str> {
         match self.last_incomplete.as_ref() {
@@ -72,7 +74,9 @@ impl Conversation {
     }
     #[cfg(windows)]
     pub(crate) fn begin_ordinary_turn(&mut self, input: &str) {
-        if !self.text.is_empty() { self.text.push_str("\n\n"); }
+        if !self.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
         self.text.push_str("输入：");
         self.text.push_str(input);
         self.text.push_str("\n\n回答：\n");

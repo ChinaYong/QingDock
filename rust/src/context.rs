@@ -9,8 +9,8 @@ use windows::{
     core::{HRESULT, PCWSTR},
     Win32::{
         System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, STGM_READ,
         },
         UI::Shell::{IShellLinkW, ShellLink},
     },
@@ -58,7 +58,10 @@ unsafe fn item(menu: HMENU, id: usize, text: &str) {
 }
 
 pub fn show(
-    owner: HWND, at: POINT, state: MenuState, font: &crate::launcher_theme::InterfaceFont,
+    owner: HWND,
+    at: POINT,
+    state: MenuState,
+    font: &crate::launcher_theme::InterfaceFont,
     observe_track: Option<fn(Option<i32>)>,
 ) -> Option<MenuAction> {
     unsafe {
@@ -68,8 +71,15 @@ pub fn show(
         }
         item(menu, 1, "打开");
         if state.recent {
-            item(menu, 2, if state.recent_delete_shortcut { "从最近使用中移除\tDel" }
-                else { "从最近使用中移除" });
+            item(
+                menu,
+                2,
+                if state.recent_delete_shortcut {
+                    "从最近使用中移除\tDel"
+                } else {
+                    "从最近使用中移除"
+                },
+            );
         }
 
         let pins = CreatePopupMenu();
@@ -77,14 +87,28 @@ pub fn show(
             item(
                 pins,
                 3,
-                if state.launcher_pinned { "取消固定到搜索框" } else { "固定到搜索框" },
+                if state.launcher_pinned {
+                    "取消固定到搜索框"
+                } else {
+                    "固定到搜索框"
+                },
             );
             item(
                 pins,
                 4,
-                if state.panel_pinned { "取消固定到超级面板" } else { "固定到超级面板" },
+                if state.panel_pinned {
+                    "取消固定到超级面板"
+                } else {
+                    "固定到超级面板"
+                },
             );
-            if AppendMenuW(menu, MF_POPUP, pins as usize, native::wide("固定位置").as_ptr()) == 0 {
+            if AppendMenuW(
+                menu,
+                MF_POPUP,
+                pins as usize,
+                native::wide("固定位置").as_ptr(),
+            ) == 0
+            {
                 // Once attached, the parent owns it; otherwise we still do.
                 DestroyMenu(pins);
             }
@@ -92,10 +116,14 @@ pub fn show(
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(menu, 5, "打开文件位置（找不到目标时打开快捷方式目录）");
-        if state.can_elevate { item(menu, 6, "以管理员身份打开"); }
+        if state.can_elevate {
+            item(menu, 6, "以管理员身份打开");
+        }
 
         let style = crate::result_menu_style::MenuStyle::install(owner, menu, font, true);
-        if let Some(observe) = observe_track { observe(None); }
+        if let Some(observe) = observe_track {
+            observe(None);
+        }
         let chosen = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | if style.is_none() { TPM_NONOTIFY } else { 0 },
@@ -105,10 +133,13 @@ pub fn show(
             owner,
             null(),
         );
-        if let Some(observe) = observe_track { observe(Some(chosen)); }
+        if let Some(observe) = observe_track {
+            observe(Some(chosen));
+        }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
-        MenuAction::from_command(chosen as u32).filter(|action| *action != MenuAction::RunAdmin || state.can_elevate)
+        MenuAction::from_command(chosen as u32)
+            .filter(|action| *action != MenuAction::RunAdmin || state.can_elevate)
     }
 }
 
@@ -129,17 +160,39 @@ pub enum RegisteredMenuAction {
 }
 
 unsafe fn build_registered_menu(state: RegisteredMenu) -> HMENU {
-    if state.launcher.is_none() && state.panel.is_none() && !state.edit_shortcut { return null_mut(); }
+    if state.launcher.is_none() && state.panel.is_none() && !state.edit_shortcut {
+        return null_mut();
+    }
     let menu = CreatePopupMenu();
-    if menu.is_null() { return menu; }
+    if menu.is_null() {
+        return menu;
+    }
     if let Some(pinned) = state.launcher {
-        item(menu, 1, if pinned { "取消固定到搜索框" } else { "固定到搜索框" });
+        item(
+            menu,
+            1,
+            if pinned {
+                "取消固定到搜索框"
+            } else {
+                "固定到搜索框"
+            },
+        );
     }
     if let Some(pinned) = state.panel {
-        item(menu, 2, if pinned { "取消固定到超级面板" } else { "固定到超级面板" });
+        item(
+            menu,
+            2,
+            if pinned {
+                "取消固定到超级面板"
+            } else {
+                "固定到超级面板"
+            },
+        );
     }
     if state.edit_shortcut {
-        if state.launcher.is_some() || state.panel.is_some() { AppendMenuW(menu, MF_SEPARATOR, 0, null()); }
+        if state.launcher.is_some() || state.panel.is_some() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
         item(menu, usize::from(EDIT_SHORTCUT), "编辑这条指令…");
     }
     menu
@@ -157,17 +210,32 @@ fn registered_target(command: i32, state: RegisteredMenu) -> Option<RegisteredMe
 }
 
 pub fn show_registered(
-    owner: HWND, at: POINT, state: RegisteredMenu, font: &crate::launcher_theme::InterfaceFont,
+    owner: HWND,
+    at: POINT,
+    state: RegisteredMenu,
+    font: &crate::launcher_theme::InterfaceFont,
     observe_track: Option<fn(Option<i32>)>,
 ) -> Option<RegisteredMenuAction> {
     unsafe {
         let menu = build_registered_menu(state);
-        if menu.is_null() { return None; }
+        if menu.is_null() {
+            return None;
+        }
         let style = crate::result_menu_style::MenuStyle::install(owner, menu, font, false);
-        if let Some(observe) = observe_track { observe(None); }
-        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | if state.edit_shortcut || style.is_some() { 0 } else { TPM_NONOTIFY };
+        if let Some(observe) = observe_track {
+            observe(None);
+        }
+        let flags = TPM_RETURNCMD
+            | TPM_RIGHTBUTTON
+            | if state.edit_shortcut || style.is_some() {
+                0
+            } else {
+                TPM_NONOTIFY
+            };
         let command = TrackPopupMenu(menu, flags, at.x, at.y, 0, owner, null());
-        if let Some(observe) = observe_track { observe(Some(command)); }
+        if let Some(observe) = observe_track {
+            observe(Some(command));
+        }
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
         registered_target(command, state)
@@ -204,7 +272,9 @@ pub fn run_admin(path: &Path) -> Res<()> {
         )
     } as usize;
     if code <= 32 {
-        return Err(format!("没有以管理员身份打开应用（Windows Shell 错误 {code}）。"));
+        return Err(format!(
+            "没有以管理员身份打开应用（Windows Shell 错误 {code}）。"
+        ));
     }
     Ok(())
 }
@@ -228,7 +298,10 @@ pub fn open_location(path: &Path) -> Res<()> {
     {
         return native::open(folder.as_os_str());
     }
-    let folder = path.parent().filter(|p| p.is_dir()).ok_or("找不到快捷方式目录。")?;
+    let folder = path
+        .parent()
+        .filter(|p| p.is_dir())
+        .ok_or("找不到快捷方式目录。")?;
     native::open(folder.as_os_str())
 }
 
@@ -276,11 +349,14 @@ pub(crate) fn fixture_shortcut(target: &Path, shortcut: &Path) -> Res<()> {
     let link_path = native::wide_os(shortcut.as_os_str())?;
     unsafe {
         let _com = shell_apartment().map_err(|e| e.to_string())?;
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        link.SetPath(PCWSTR(path.as_ptr()))
             .map_err(|e| e.to_string())?;
-        link.SetPath(PCWSTR(path.as_ptr())).map_err(|e| e.to_string())?;
-        let file: IPersistFile = windows::core::Interface::cast(&link).map_err(|e| e.to_string())?;
-        file.Save(PCWSTR(link_path.as_ptr()), false).map_err(|e| e.to_string())
+        let file: IPersistFile =
+            windows::core::Interface::cast(&link).map_err(|e| e.to_string())?;
+        file.Save(PCWSTR(link_path.as_ptr()), false)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -298,21 +374,39 @@ mod tests {
     #[test]
     fn registered_pin_menu_only_offers_supported_targets() {
         use crate::plugins::Surface;
-        let state = RegisteredMenu { launcher: None, panel: Some(true), edit_shortcut: false };
+        let state = RegisteredMenu {
+            launcher: None,
+            panel: Some(true),
+            edit_shortcut: false,
+        };
         let menu = unsafe { build_registered_menu(state) };
         assert!(!menu.is_null());
         let mut label = [0u16; 64];
         let count = unsafe { GetMenuItemCount(menu) };
         let len = unsafe { GetMenuStringW(menu, 2, label.as_mut_ptr(), 64, MF_BYCOMMAND) };
-        unsafe { DestroyMenu(menu); }
+        unsafe {
+            DestroyMenu(menu);
+        }
         assert_eq!(count, 1);
-        assert_eq!(String::from_utf16_lossy(&label[..len as usize]), "取消固定到超级面板");
+        assert_eq!(
+            String::from_utf16_lossy(&label[..len as usize]),
+            "取消固定到超级面板"
+        );
         assert_eq!(registered_target(0, state), None);
         assert_eq!(registered_target(1, state), None);
-        assert_eq!(registered_target(2, state), Some(RegisteredMenuAction::Pin(Surface::Selection)));
+        assert_eq!(
+            registered_target(2, state),
+            Some(RegisteredMenuAction::Pin(Surface::Selection))
+        );
         assert_eq!(registered_target(i32::from(EDIT_SHORTCUT), state), None);
-        let editable = RegisteredMenu { edit_shortcut: true, ..state };
-        assert_eq!(registered_target(i32::from(EDIT_SHORTCUT), editable), Some(RegisteredMenuAction::EditShortcut));
+        let editable = RegisteredMenu {
+            edit_shortcut: true,
+            ..state
+        };
+        assert_eq!(
+            registered_target(i32::from(EDIT_SHORTCUT), editable),
+            Some(RegisteredMenuAction::EditShortcut)
+        );
     }
 
     #[test]

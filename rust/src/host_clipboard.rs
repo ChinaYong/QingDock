@@ -62,10 +62,14 @@ fn read_launcher_formats<T>(
 }
 
 fn u16_le(data: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(data.get(offset..offset + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        data.get(offset..offset + 2)?.try_into().ok()?,
+    ))
 }
 fn u32_le(data: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 fn decode_dropfiles(
@@ -136,13 +140,15 @@ fn dib_metadata(data: &[u8]) -> Option<ImageMetadata> {
             u32::from(u16_le(data, 4)?),
             u32::from(u16_le(data, 6)?),
             ImageFormat::Dib,
-        ).ok();
+        )
+        .ok();
     }
     let planes = u16_le(data, 12)?;
     let bits = u16_le(data, 14)?;
     let compression = u32_le(data, 16)?;
-    if planes != 1 || !(matches!(bits, 1 | 4 | 8 | 16 | 24 | 32)
-        || (bits == 0 && matches!(compression, 4 | 5)))
+    if planes != 1
+        || !(matches!(bits, 1 | 4 | 8 | 16 | 24 | 32)
+            || (bits == 0 && matches!(compression, 4 | 5)))
     {
         return None;
     }
@@ -179,26 +185,32 @@ fn png_crc(data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= u32::from(byte);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
 }
 
 #[cfg(windows)]
-pub use win32::{
-    launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text, take_shell_drop, LauncherClipboard,
-};
-#[cfg(windows)]
 pub(crate) use win32::read_drop_data;
+#[cfg(windows)]
+pub use win32::{
+    launcher_clipboard_sequence, read_launcher_clipboard, read_question_clipboard_text,
+    take_shell_drop, LauncherClipboard,
+};
 #[cfg(windows)]
 pub(crate) use win32::{read_home_vision_clipboard, HomeVisionClipboard, PastedRaster};
 
 #[cfg(windows)]
 mod win32 {
     use super::{
-        decode_dropfiles, decode_unicode_text, dib_metadata, png_metadata, read_launcher_formats, with_current_clipboard,
-        MAX_CLIPBOARD_TEXT_UNITS, MAX_DIB_HEADER, MAX_DROP_BYTES, PNG_HEADER,
+        decode_dropfiles, decode_unicode_text, dib_metadata, png_metadata, read_launcher_formats,
+        with_current_clipboard, MAX_CLIPBOARD_TEXT_UNITS, MAX_DIB_HEADER, MAX_DROP_BYTES,
+        PNG_HEADER,
     };
     use crate::{host_input::HostInput, image_thumbnail::Thumbnail};
     use std::{path::PathBuf, ptr::null_mut};
@@ -274,14 +286,22 @@ mod win32 {
     }
 
     fn with_global_bytes<T>(
-        handle: HGLOBAL, limit: usize, allow_header_only: bool,
+        handle: HGLOBAL,
+        limit: usize,
+        allow_header_only: bool,
         read: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        if handle.is_null() { return None; }
+        if handle.is_null() {
+            return None;
+        }
         let size = unsafe { GlobalSize(handle) };
-        if size == 0 || (!allow_header_only && size > limit) { return None; }
+        if size == 0 || (!allow_header_only && size > limit) {
+            return None;
+        }
         let ptr = unsafe { GlobalLock(handle) };
-        if ptr.is_null() { return None; }
+        if ptr.is_null() {
+            return None;
+        }
         let _locked = GlobalMemoryLock(handle);
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size.min(limit)) };
         read(bytes)
@@ -296,7 +316,14 @@ mod win32 {
         // Invalid conversions fail instead of changing the path silently.
         let len = i32::try_from(name.len()).ok()?;
         let required = unsafe {
-            MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name.as_ptr(), len, null_mut(), 0)
+            MultiByteToWideChar(
+                CP_ACP,
+                MB_ERR_INVALID_CHARS,
+                name.as_ptr(),
+                len,
+                null_mut(),
+                0,
+            )
         };
         if required <= 0 || required > len {
             return None;
@@ -321,7 +348,11 @@ mod win32 {
 
     struct ShellDrop(HDROP);
     impl Drop for ShellDrop {
-        fn drop(&mut self) { unsafe { DragFinish(self.0); } }
+        fn drop(&mut self) {
+            unsafe {
+                DragFinish(self.0);
+            }
+        }
     }
 
     fn files_from_drop_bytes(bytes: &[u8]) -> Option<HostInput> {
@@ -338,20 +369,30 @@ mod win32 {
     pub fn take_shell_drop(handle: usize) -> Option<HostInput> {
         use std::os::windows::ffi::OsStringExt;
         let handle = handle as HDROP;
-        if handle.is_null() { return None; }
+        if handle.is_null() {
+            return None;
+        }
         let _drop = ShellDrop(handle);
         let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) } as usize;
-        if count == 0 || count > super::MAX_FILE_COUNT { return None; }
+        if count == 0 || count > super::MAX_FILE_COUNT {
+            return None;
+        }
         let mut files = Vec::with_capacity(count);
         for i in 0..count as u32 {
             let needed = unsafe { DragQueryFileW(handle, i, null_mut(), 0) } as usize;
-            if needed == 0 || needed > super::MAX_PATH_UNITS { return None; }
+            if needed == 0 || needed > super::MAX_PATH_UNITS {
+                return None;
+            }
             let mut value = vec![0u16; needed + 1];
-            let copied = unsafe { DragQueryFileW(handle, i, value.as_mut_ptr(), value.len() as u32) } as usize;
+            let copied =
+                unsafe { DragQueryFileW(handle, i, value.as_mut_ptr(), value.len() as u32) }
+                    as usize;
             if copied != needed || value[needed] != 0 || value[..needed].contains(&0) {
                 return None;
             }
-            files.push(PathBuf::from(std::ffi::OsString::from_wide(&value[..needed])));
+            files.push(PathBuf::from(std::ffi::OsString::from_wide(
+                &value[..needed],
+            )));
         }
         HostInput::files(files).ok()
     }
@@ -381,25 +422,35 @@ mod win32 {
             |clipboard| {
                 match read_launcher_formats(
                     available(CF_HDROP),
-                    || clipboard.with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes)
-                        .map(|input| LauncherClipboard::Object(input, None, None)),
+                    || {
+                        clipboard
+                            .with_data(CF_HDROP, MAX_DROP_BYTES, false, files_from_drop_bytes)
+                            .map(|input| LauncherClipboard::Object(input, None, None))
+                    },
                     || {
                         let (input, thumbnail, format) = clipboard_image(clipboard)?;
                         // Ordinary paste still accepts delayed rendering. Only the
                         // original unchanged sequence can authorize explicit reuse.
                         let raster = (launcher_clipboard_sequence() == expected_sequence)
-                            .then_some(PastedRaster { sequence: expected_sequence, format });
+                            .then_some(PastedRaster {
+                                sequence: expected_sequence,
+                                format,
+                            });
                         Some(LauncherClipboard::Object(input, thumbnail, raster))
                     },
                     || {
                         // Do not check text availability on object-only import.
-                        if !include_text || !available(CF_UNICODETEXT) { return None; }
-                        clipboard.with_data(
-                            CF_UNICODETEXT,
-                            (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
-                            true,
-                            decode_unicode_text,
-                        ).map(LauncherClipboard::Text)
+                        if !include_text || !available(CF_UNICODETEXT) {
+                            return None;
+                        }
+                        clipboard
+                            .with_data(
+                                CF_UNICODETEXT,
+                                (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
+                                true,
+                                decode_unicode_text,
+                            )
+                            .map(LauncherClipboard::Text)
                     },
                 ) {
                     Ok(result) => result,
@@ -417,7 +468,10 @@ mod win32 {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RasterFormat { Png(u32), Dib(u32) }
+    enum RasterFormat {
+        Png(u32),
+        Dib(u32),
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct PastedRaster {
@@ -435,44 +489,78 @@ mod win32 {
         }
     }
 
-    pub(crate) fn read_home_vision_clipboard(expected: u32, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
+    pub(crate) fn read_home_vision_clipboard(
+        expected: u32,
+        current: impl Fn() -> bool,
+    ) -> Option<HomeVisionClipboard> {
         read_exact_vision_clipboard(expected, None, current)
     }
 
-    fn read_exact_vision_clipboard(expected: u32, source: Option<RasterFormat>, current: impl Fn() -> bool) -> Option<HomeVisionClipboard> {
+    fn read_exact_vision_clipboard(
+        expected: u32,
+        source: Option<RasterFormat>,
+        current: impl Fn() -> bool,
+    ) -> Option<HomeVisionClipboard> {
         const LIMIT: usize = 8 * 1024 * 1024;
-        if !current() { return None; }
-        with_current_clipboard(expected, launcher_clipboard_sequence, Clipboard::open, |clip| {
-            if !current() { return None; }
-            let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
-            let format = match source {
-                Some(RasterFormat::Png(actual)) if actual == png && available(png) => RasterFormat::Png(png),
-                Some(RasterFormat::Dib(actual)) if clip.first_dib_format() == Some(actual) => RasterFormat::Dib(actual),
-                Some(_) => return None,
-                None if available(png) => RasterFormat::Png(png),
-                None => RasterFormat::Dib(clip.first_dib_format()?),
-            };
-            // No substitution if the exact previously observed format fails.
-            let data = match format {
-                RasterFormat::Png(png) => clip.with_data(png, LIMIT, false,
-                    |bytes| Some(HomeVisionClipboard::Png(bytes.to_vec())))?,
-                RasterFormat::Dib(dib) => clip.with_data(dib, LIMIT, false,
-                    |bytes| Some(HomeVisionClipboard::PlainDib(bytes.to_vec())))?,
-            };
-            // Stricter than ordinary paste: never attach across a sequence
-            // transition, even when delayed rendering may have caused it.
-            (current() && launcher_clipboard_sequence() == expected).then_some(data)
-        })
+        if !current() {
+            return None;
+        }
+        with_current_clipboard(
+            expected,
+            launcher_clipboard_sequence,
+            Clipboard::open,
+            |clip| {
+                if !current() {
+                    return None;
+                }
+                let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
+                let format = match source {
+                    Some(RasterFormat::Png(actual)) if actual == png && available(png) => {
+                        RasterFormat::Png(png)
+                    }
+                    Some(RasterFormat::Dib(actual)) if clip.first_dib_format() == Some(actual) => {
+                        RasterFormat::Dib(actual)
+                    }
+                    Some(_) => return None,
+                    None if available(png) => RasterFormat::Png(png),
+                    None => RasterFormat::Dib(clip.first_dib_format()?),
+                };
+                // No substitution if the exact previously observed format fails.
+                let data = match format {
+                    RasterFormat::Png(png) => clip.with_data(png, LIMIT, false, |bytes| {
+                        Some(HomeVisionClipboard::Png(bytes.to_vec()))
+                    })?,
+                    RasterFormat::Dib(dib) => clip.with_data(dib, LIMIT, false, |bytes| {
+                        Some(HomeVisionClipboard::PlainDib(bytes.to_vec()))
+                    })?,
+                };
+                // Stricter than ordinary paste: never attach across a sequence
+                // transition, even when delayed rendering may have caused it.
+                (current() && launcher_clipboard_sequence() == expected).then_some(data)
+            },
+        )
     }
 
     // This is a deliberate text paste, not a selection probe. Do not even
     // inspect image/file/HTML formats when importing a question's background.
     pub fn read_question_clipboard_text(expected_sequence: u32) -> Option<String> {
-        with_current_clipboard(expected_sequence, launcher_clipboard_sequence, Clipboard::open, |clip| {
-            if !available(CF_UNICODETEXT) { return None; }
-            let units = clip.with_data(CF_UNICODETEXT, (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2, true, decode_unicode_text)?;
-            String::from_utf16(&units).ok()
-        })
+        with_current_clipboard(
+            expected_sequence,
+            launcher_clipboard_sequence,
+            Clipboard::open,
+            |clip| {
+                if !available(CF_UNICODETEXT) {
+                    return None;
+                }
+                let units = clip.with_data(
+                    CF_UNICODETEXT,
+                    (MAX_CLIPBOARD_TEXT_UNITS + 1) * 2,
+                    true,
+                    decode_unicode_text,
+                )?;
+                String::from_utf16(&units).ok()
+            },
+        )
     }
 
     fn clipboard_image(
@@ -482,10 +570,17 @@ mod win32 {
         let png = unsafe { RegisterClipboardFormatW(CF_PNG_NAME.as_ptr()) };
         let dib = clipboard.first_dib_format();
         let (image, format) = if available(png) {
-            clipboard.with_data(png, PNG_HEADER, true, png_metadata).map(|image| (image, RasterFormat::Png(png)))
-        } else { None }.or_else(|| {
+            clipboard
+                .with_data(png, PNG_HEADER, true, png_metadata)
+                .map(|image| (image, RasterFormat::Png(png)))
+        } else {
+            None
+        }
+        .or_else(|| {
             let dib = dib?;
-            clipboard.with_data(dib, MAX_DIB_HEADER, true, dib_metadata).map(|image| (image, RasterFormat::Dib(dib)))
+            clipboard
+                .with_data(dib, MAX_DIB_HEADER, true, dib_metadata)
+                .map(|image| (image, RasterFormat::Dib(dib)))
         })?;
         // The thumbnail is derived only on explicit paste from an offered DIB
         // that agrees with the descriptor. No image bytes leave this window.
@@ -496,10 +591,13 @@ mod win32 {
         });
         // If shown, use the precise format that supplied the thumbnail, not
         // another advertised PNG/DIB that happens to share its dimensions.
-        let format = if thumbnail.is_some() { RasterFormat::Dib(dib?) } else { format };
+        let format = if thumbnail.is_some() {
+            RasterFormat::Dib(dib?)
+        } else {
+            format
+        };
         Some((HostInput::image(image), thumbnail, format))
     }
-
 }
 
 #[cfg(test)]
@@ -518,7 +616,10 @@ mod tests {
 
         let mut full = vec![1; MAX_CLIPBOARD_TEXT_UNITS * 2];
         full.extend([0, 0]);
-        assert_eq!(decode_unicode_text(&full).unwrap().len(), MAX_CLIPBOARD_TEXT_UNITS);
+        assert_eq!(
+            decode_unicode_text(&full).unwrap().len(),
+            MAX_CLIPBOARD_TEXT_UNITS
+        );
         full.push(0);
         full.push(0);
         full[MAX_CLIPBOARD_TEXT_UNITS * 2] = 1;
@@ -530,7 +631,10 @@ mod tests {
         use std::cell::Cell;
         let sequence = Cell::new(7);
         let calls = Cell::new(0);
-        let sample = || { calls.set(calls.get() + 1); sequence.get() };
+        let sample = || {
+            calls.set(calls.get() + 1);
+            sequence.get()
+        };
         let before_open = with_current_clipboard(
             6,
             sample,
@@ -543,16 +647,24 @@ mod tests {
         let changed_by_open = with_current_clipboard(
             7,
             sample,
-            || { sequence.set(8); Some(()) },
+            || {
+                sequence.set(8);
+                Some(())
+            },
             |_| -> Option<()> { panic!("must not read a clipboard changed before opening") },
         );
         assert_eq!(changed_by_open, None);
         assert_eq!(calls.get(), 3);
 
-        let delayed_render = with_current_clipboard(8, sample, || Some(()), |_| {
-            sequence.set(9);
-            Some("valid")
-        });
+        let delayed_render = with_current_clipboard(
+            8,
+            sample,
+            || Some(()),
+            |_| {
+                sequence.set(9);
+                Some("valid")
+            },
+        );
         assert_eq!(delayed_render, Some("valid"));
         assert_eq!(calls.get(), 5, "no sequence check after delayed rendering");
     }
@@ -581,12 +693,14 @@ mod tests {
         let whole = drop_wide(&paths);
         let partial = &whole[..whole.len() - 2];
         let overflow = drop_wide(&vec![r"C:\QingDock\item"; MAX_FILE_COUNT + 1]);
-        let paste = |block: Option<&[u8]>| read_launcher_formats(
-            true,
-            || decode_dropfiles(block?, |_| None),
-            || panic!("must not check a competing image format when files are advertised"),
-            || panic!("must not check a competing text format when files are advertised"),
-        );
+        let paste = |block: Option<&[u8]>| {
+            read_launcher_formats(
+                true,
+                || decode_dropfiles(block?, |_| None),
+                || panic!("must not check a competing image format when files are advertised"),
+                || panic!("must not check a competing text format when files are advertised"),
+            )
+        };
         assert_eq!(paste(None), Err(IncompleteFileList));
         assert_eq!(paste(Some(partial)), Err(IncompleteFileList));
         assert_eq!(paste(Some(&overflow)), Err(IncompleteFileList));
@@ -600,22 +714,35 @@ mod tests {
         let text = read_launcher_formats(
             false,
             absent_files,
-            || { scanned_image = true; None },
+            || {
+                scanned_image = true;
+                None
+            },
             || Some("text"),
         );
         assert!(scanned_image);
         assert_eq!(text, Ok(Some("text")));
         assert_eq!(
-            read_launcher_formats(false, absent_files, || Some("image"), || panic!("image already won")),
+            read_launcher_formats(
+                false,
+                absent_files,
+                || Some("image"),
+                || panic!("image already won")
+            ),
             Ok(Some("image")),
         );
-        assert_eq!(read_launcher_formats(false, absent_files, || None, || None), Ok(None));
+        assert_eq!(
+            read_launcher_formats(false, absent_files, || None, || None),
+            Ok(None)
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn native_drop_handle_returns_unicode_file_paths_without_clipboard_access() {
-        use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
         let value = r"C:\工作 区\fixture.txt";
         let data = drop_wide(&[value]);
         unsafe {

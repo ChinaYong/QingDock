@@ -50,16 +50,31 @@ pub(crate) fn clear_pick_state(owner: HWND) {
 pub(crate) fn parse_translation_display(raw: &str) -> (String, String, String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return ("机器翻译".to_owned(), String::new(), String::new(), String::new());
+        return (
+            "机器翻译".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
     }
     let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or("");
     let rest: Vec<&str> = lines.collect();
     if rest.is_empty() {
         if let Some((meta, body)) = first.split_once("：").or_else(|| first.split_once(": ")) {
-            return (meta.trim().to_owned(), String::new(), String::new(), body.trim().to_owned());
+            return (
+                meta.trim().to_owned(),
+                String::new(),
+                String::new(),
+                body.trim().to_owned(),
+            );
         }
-        return ("自动翻译".to_owned(), String::new(), String::new(), first.to_owned());
+        return (
+            "自动翻译".to_owned(),
+            String::new(),
+            String::new(),
+            first.to_owned(),
+        );
     }
     let meta = first.to_owned();
     if rest.len() >= 2 {
@@ -118,7 +133,9 @@ pub(crate) fn set_pick_chrome(
 pub(crate) fn pick_visual(owner: HWND, row: usize) -> Option<ActionVisual> {
     PICK_STATE.with(|slot| {
         let s = slot.borrow();
-        (s.owner == owner as usize).then(|| s.items.get(row).cloned()).flatten()
+        (s.owner == owner as usize)
+            .then(|| s.items.get(row).cloned())
+            .flatten()
     })
 }
 
@@ -136,7 +153,9 @@ pub(crate) unsafe fn paint_pick_background(
         let s = slot.borrow();
         (s.owner == hwnd as usize).then(|| s.clone())
     });
-    let Some(state) = state else { return false; };
+    let Some(state) = state else {
+        return false;
+    };
 
     ui_d2d::paint_buffered(dc, client, dpi, |c| {
         c.clear(tokens.bg);
@@ -162,7 +181,10 @@ pub(crate) unsafe fn paint_pick_background(
 
         if state.divider_y > 0 {
             let dy = state.divider_y as f32 * scale;
-            c.fill_rect(RectF::new(12.0, dy, (c.width() - 24.0).max(0.0), 1.0), tokens.edge);
+            c.fill_rect(
+                RectF::new(12.0, dy, (c.width() - 24.0).max(0.0), 1.0),
+                tokens.edge,
+            );
         }
 
         if let Some(card_px) = state.translation_card {
@@ -174,7 +196,12 @@ pub(crate) unsafe fn paint_pick_background(
 
                 let icon_r = RectF::new(card.x + 11.0, card.y + 9.0, 14.0, 14.0);
                 draw_icon(c, UiIcon::Languages, icon_r, tokens.blue);
-                let meta_r = RectF::new(icon_r.right() + 6.0, card.y + 7.0, (card.w - 118.0).max(40.0), 18.0);
+                let meta_r = RectF::new(
+                    icon_r.right() + 6.0,
+                    card.y + 7.0,
+                    (card.w - 118.0).max(40.0),
+                    18.0,
+                );
                 c.draw_text(
                     &state.translation_meta,
                     meta_r,
@@ -202,7 +229,9 @@ pub(crate) unsafe fn paint_pick_translation_body(
         let s = slot.borrow();
         (s.owner == hwnd as usize).then(|| s.clone())
     });
-    let Some(state) = state else { return false; };
+    let Some(state) = state else {
+        return false;
+    };
     ui_d2d::paint_buffered(dc, rect, dpi, |c| {
         let w = c.width();
         let h = c.height();
@@ -286,7 +315,11 @@ pub(crate) unsafe fn paint_pick_tile(
             });
         }
 
-        let label = if visual.short_title.is_empty() { &visual.title } else { &visual.short_title };
+        let label = if visual.short_title.is_empty() {
+            &visual.title
+        } else {
+            &visual.short_title
+        };
         let text_r = RectF::new(
             card.x + 3.0,
             icon_r.bottom() + 4.0,
@@ -297,7 +330,11 @@ pub(crate) unsafe fn paint_pick_tile(
             label,
             text_r,
             11.5,
-            if selected { TextWeight::SemiBold } else { TextWeight::Normal },
+            if selected {
+                TextWeight::SemiBold
+            } else {
+                TextWeight::Normal
+            },
             TextAlign::Center,
             false,
             true,
@@ -337,7 +374,12 @@ pub(crate) unsafe fn paint_pick_row(
         }
 
         let icon_s = (card.h - 10.0).clamp(20.0, 26.0);
-        let icon_r = RectF::new(card.x + 10.0, card.y + (card.h - icon_s) * 0.5, icon_s, icon_s);
+        let icon_r = RectF::new(
+            card.x + 10.0,
+            card.y + (card.h - icon_s) * 0.5,
+            icon_s,
+            icon_s,
+        );
         let drew_bmp = visual.bitmap_id != 0 && c.draw_icon_bitmap(visual.bitmap_id, icon_r);
         if !drew_bmp {
             c.draw_icon_box(icon_r, 6.5, visual.tone, tokens, |c, gr, fg| {
@@ -347,7 +389,12 @@ pub(crate) unsafe fn paint_pick_row(
 
         let mut right_edge = card.right() - 8.0;
         if selected {
-            let chev = RectF::new(right_edge - 14.0, card.y + (card.h - 14.0) * 0.5, 14.0, 14.0);
+            let chev = RectF::new(
+                right_edge - 14.0,
+                card.y + (card.h - 14.0) * 0.5,
+                14.0,
+                14.0,
+            );
             draw_icon(c, UiIcon::ChevronRight, chev, tokens.blue.with_alpha(0.8));
             right_edge = chev.x - 4.0;
         }
@@ -375,7 +422,11 @@ pub(crate) unsafe fn paint_pick_row(
             &visual.title,
             title_r,
             13.5,
-            if selected { TextWeight::SemiBold } else { TextWeight::Medium },
+            if selected {
+                TextWeight::SemiBold
+            } else {
+                TextWeight::Medium
+            },
             TextAlign::Left,
             false,
             true,
@@ -407,13 +458,46 @@ pub(crate) unsafe fn paint_pick_layout_toggle(
         let left_slot = RectF::new(track.x + 2.5, track.y + 2.5, half, (track.h - 5.0).max(8.0));
         let right_slot = RectF::new(left_slot.right() + 1.0, track.y + 2.5, half, left_slot.h);
         let active_slot = if grid_active { right_slot } else { left_slot };
-        c.fill_rounded_rect(active_slot, 5.0, if pressed { tokens.selection } else { tokens.paper });
+        c.fill_rounded_rect(
+            active_slot,
+            5.0,
+            if pressed {
+                tokens.selection
+            } else {
+                tokens.paper
+            },
+        );
         c.stroke_rounded_rect(active_slot, 5.0, 0.75, tokens.edge);
 
         let icon_s = (left_slot.h * 0.65).clamp(11.0, 15.0);
-        let center_in = |r: RectF| RectF::new(r.x + (r.w - icon_s) * 0.5, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s);
-        draw_icon(c, UiIcon::LayoutList, center_in(left_slot), if !grid_active { tokens.blue } else { tokens.muted });
-        draw_icon(c, UiIcon::LayoutGrid, center_in(right_slot), if grid_active { tokens.blue } else { tokens.muted });
+        let center_in = |r: RectF| {
+            RectF::new(
+                r.x + (r.w - icon_s) * 0.5,
+                r.y + (r.h - icon_s) * 0.5,
+                icon_s,
+                icon_s,
+            )
+        };
+        draw_icon(
+            c,
+            UiIcon::LayoutList,
+            center_in(left_slot),
+            if !grid_active {
+                tokens.blue
+            } else {
+                tokens.muted
+            },
+        );
+        draw_icon(
+            c,
+            UiIcon::LayoutGrid,
+            center_in(right_slot),
+            if grid_active {
+                tokens.blue
+            } else {
+                tokens.muted
+            },
+        );
     })
 }
 

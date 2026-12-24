@@ -3,7 +3,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=QINGDOCK_BUILD_COMMIT");
     if let Ok(commit) = std::env::var("QINGDOCK_BUILD_COMMIT") {
         assert!(
-            commit.len() == 40 && commit.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            commit.len() == 40
+                && commit
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
             "QINGDOCK_BUILD_COMMIT must be a full lowercase Git SHA"
         );
         println!("cargo:rustc-env=QINGDOCK_EMBEDDED_COMMIT={commit}");

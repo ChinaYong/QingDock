@@ -17,7 +17,10 @@ pub fn write_new(path: &std::path::Path) -> std::io::Result<()> {
         "version": VERSION,
         "commit": COMMIT,
     });
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     writeln!(file, "{record}")
 }
 
@@ -29,7 +32,11 @@ pub fn run_cli() -> Option<i32> {
     let Some(path) = args.next().filter(|_| args.next().is_none()) else {
         return Some(2);
     };
-    Some(if write_new(std::path::Path::new(&path)).is_ok() { 0 } else { 1 })
+    Some(if write_new(std::path::Path::new(&path)).is_ok() {
+        0
+    } else {
+        1
+    })
 }
 
 #[cfg(test)]

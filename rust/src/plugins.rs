@@ -1,4 +1,7 @@
-use crate::{core::{self, Preset, Res, Settings, Shortcut}, host_input::{file_stems, HostInput, InputKind, ShellItemKind}};
+use crate::{
+    core::{self, Preset, Res, Settings, Shortcut},
+    host_input::{file_stems, HostInput, InputKind, ShellItemKind},
+};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,27 +84,50 @@ struct PreviewRow {
 }
 impl InlinePreview {
     fn validate(&self) -> Res<()> {
-        let plain = |s: &str, cap| !s.trim().is_empty() && s.chars().count() <= cap
-            && !s.chars().any(char::is_control);
-        if !plain(&self.heading, 48) || self.lines.len() > 3
+        let plain = |s: &str, cap| {
+            !s.trim().is_empty() && s.chars().count() <= cap && !s.chars().any(char::is_control)
+        };
+        if !plain(&self.heading, 48)
+            || self.lines.len() > 3
             || self.lines.iter().any(|s| !plain(s, 125))
             || self.query_rows.len() > 128
-            || self.query_rows.iter().any(|r| !plain(&r.key, 64) || !plain(&r.line, 125))
-            || (self.lines.is_empty() && self.query_rows.is_empty()) {
+            || self
+                .query_rows
+                .iter()
+                .any(|r| !plain(&r.key, 64) || !plain(&r.line, 125))
+            || (self.lines.is_empty() && self.query_rows.is_empty())
+        {
             return Err("插件预览需要标题，最多 3 行说明以及 128 条本地索引项。".into());
         }
         Ok(())
     }
     fn resolve(&self, input: &str) -> Option<Self> {
-        let query = input.trim().chars().take(64).collect::<String>().to_lowercase();
+        let query = input
+            .trim()
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .to_lowercase();
         let rows: Vec<String> = if query.is_empty() {
             vec![]
         } else {
-            self.query_rows.iter().filter(|r| r.key.to_lowercase().starts_with(&query))
-                .take(3).map(|r| r.line.clone()).collect()
+            self.query_rows
+                .iter()
+                .filter(|r| r.key.to_lowercase().starts_with(&query))
+                .take(3)
+                .map(|r| r.line.clone())
+                .collect()
         };
-        let lines = if rows.is_empty() { self.lines.clone() } else { rows };
-        (!lines.is_empty()).then(|| Self { heading: self.heading.clone(), lines, query_rows: vec![] })
+        let lines = if rows.is_empty() {
+            self.lines.clone()
+        } else {
+            rows
+        };
+        (!lines.is_empty()).then(|| Self {
+            heading: self.heading.clone(),
+            lines,
+            query_rows: vec![],
+        })
     }
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -134,7 +160,9 @@ pub enum Run {
     AskAboutSelection,
     AskAboutClipboard,
     // A Selection NoInput template; only the host may bind its retained receipt.
-    ReopenProcessOutput { receipt: Option<ReopenOutput> },
+    ReopenProcessOutput {
+        receipt: Option<ReopenOutput>,
+    },
     ObjectDetails,
     RevealLocalFile,
     CopyObject(ObjectCopy),
@@ -170,9 +198,13 @@ pub enum ObjectCopy {
 impl ObjectCopy {
     pub(crate) fn text(self, input: &HostInput, kinds: &[ShellItemKind]) -> Res<String> {
         match self {
-            Self::SelectedText => input.as_text().filter(|value| !value.trim().is_empty())
-                .map(str::to_owned).ok_or_else(|| "没有内容可复制。".into()),
-            Self::ImageSize => input.as_image()
+            Self::SelectedText => input
+                .as_text()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "没有内容可复制。".into()),
+            Self::ImageSize => input
+                .as_image()
                 .map(|img| format!("{} × {}", img.width(), img.height()))
                 .ok_or_else(|| "当前不是图片。".into()),
             Self::FileStems => file_stems(input, kinds)
@@ -180,14 +212,21 @@ impl ObjectCopy {
                 .ok_or_else(|| "只支持类型已确认且都带扩展名的文件。".into()),
             Self::FilePaths | Self::FileNames => {
                 let items = input.as_files().ok_or("当前不是文件选区。")?;
-                let lines = items.iter().map(|path| {
-                    let item = if matches!(self, Self::FileNames) {
-                        path.file_name().unwrap_or(path.as_os_str())
-                    } else { path.as_os_str() };
-                    let value = item.to_str().ok_or("路径含无法无损复制的字符。")?;
-                    if value.contains(['\r', '\n']) { return Err("路径含换行，无法安全复制为逐行清单。"); }
-                    Ok(value)
-                }).collect::<Result<Vec<_>, _>>()?;
+                let lines = items
+                    .iter()
+                    .map(|path| {
+                        let item = if matches!(self, Self::FileNames) {
+                            path.file_name().unwrap_or(path.as_os_str())
+                        } else {
+                            path.as_os_str()
+                        };
+                        let value = item.to_str().ok_or("路径含无法无损复制的字符。")?;
+                        if value.contains(['\r', '\n']) {
+                            return Err("路径含换行，无法安全复制为逐行清单。");
+                        }
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(lines.join("\r\n"))
             }
         }
@@ -223,24 +262,36 @@ impl FileRule {
         match self {
             Self::Any => input.as_files().map(|_| 105),
             Self::Stems => file_stems(input, kinds).map(|_| 104),
-            Self::ShortcutExtensions(extensions) => shortcut_paths(input, kinds, extensions).map(|_| 95),
+            Self::ShortcutExtensions(extensions) => {
+                shortcut_paths(input, kinds, extensions).map(|_| 95)
+            }
             #[cfg(test)]
             Self::Extensions(extensions) => {
                 let paths = input.as_files()?;
-                (!paths.is_empty() && paths.len() == kinds.len()
+                (!paths.is_empty()
+                    && paths.len() == kinds.len()
                     && paths.iter().zip(kinds).all(|(path, kind)| {
                         *kind == ShellItemKind::File
-                            && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-                                extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                            })
-                    })).then_some(105)
+                            && path
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| {
+                                    extensions
+                                        .iter()
+                                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                                })
+                    }))
+                .then_some(105)
             }
         }
     }
 
     #[cfg(test)]
     fn extensions(extensions: &[&str]) -> Self {
-        let mut extensions = extensions.iter().map(|ext| ext.to_ascii_lowercase()).collect::<Vec<_>>();
+        let mut extensions = extensions
+            .iter()
+            .map(|ext| ext.to_ascii_lowercase())
+            .collect::<Vec<_>>();
         extensions.sort_unstable();
         extensions.dedup();
         Self::Extensions(extensions)
@@ -264,46 +315,89 @@ impl Entry {
 
     #[cfg(any(windows, test))]
     fn supports_launcher_text(&self) -> bool {
-        self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
-            Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
-        ))
+        self.rules_for(Surface::Launcher).any(|rule| {
+            matches!(
+                rule,
+                Rule::Keyword(_)
+                    | Rule::PresetText(_)
+                    | Rule::Regex(..)
+                    | Rule::Url
+                    | Rule::Any
+                    | Rule::Input(InputKind::Text)
+            )
+        })
     }
 
     fn supports_launcher_alias(&self) -> bool {
-        !self.plugin.is_empty() && self.id.contains('/') && self.surfaces.contains(&Surface::Launcher)
-            && self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
-                Rule::Keyword(_) | Rule::Alias(_) | Rule::PresetText(_) | Rule::Regex(..)
-                | Rule::Url | Rule::Any | Rule::Featured | Rule::HomeClipboardQuestion
-                | Rule::Input(InputKind::Text)
-            ))
+        !self.plugin.is_empty()
+            && self.id.contains('/')
+            && self.surfaces.contains(&Surface::Launcher)
+            && self.rules_for(Surface::Launcher).any(|rule| {
+                matches!(
+                    rule,
+                    Rule::Keyword(_)
+                        | Rule::Alias(_)
+                        | Rule::PresetText(_)
+                        | Rule::Regex(..)
+                        | Rule::Url
+                        | Rule::Any
+                        | Rule::Featured
+                        | Rule::HomeClipboardQuestion
+                        | Rule::Input(InputKind::Text)
+                )
+            })
     }
 
     fn alias_takes_text(&self) -> bool {
-        matches!(self.run, Run::Shortcut(_) | Run::Preset(_) | Run::TextPreset(_)
-            | Run::External { .. } | Run::Translation)
-            && self.rules_for(Surface::Launcher).any(|rule| matches!(rule,
-                Rule::Keyword(_) | Rule::PresetText(_) | Rule::Regex(..) | Rule::Url | Rule::Any | Rule::Input(InputKind::Text)
-            ))
+        matches!(
+            self.run,
+            Run::Shortcut(_)
+                | Run::Preset(_)
+                | Run::TextPreset(_)
+                | Run::External { .. }
+                | Run::Translation
+        ) && self.rules_for(Surface::Launcher).any(|rule| {
+            matches!(
+                rule,
+                Rule::Keyword(_)
+                    | Rule::PresetText(_)
+                    | Rule::Regex(..)
+                    | Rule::Url
+                    | Rule::Any
+                    | Rule::Input(InputKind::Text)
+            )
+        })
     }
 
     fn supports_action_hotkey(&self) -> bool {
-        !self.plugin.is_empty() && self.id.contains('/')
+        !self.plugin.is_empty()
+            && self.id.contains('/')
             && (self.supports_launcher_alias() || matches!(self.run, Run::OpenQuickWorkbench))
     }
 
     fn apply_action_aliases(&mut self, aliases: &[String]) -> Vec<String> {
-        if !self.supports_launcher_alias() { return Vec::new(); }
+        if !self.supports_launcher_alias() {
+            return Vec::new();
+        }
         let cleaned = core::clean_action_aliases(aliases);
-        if cleaned.is_empty() { return Vec::new(); }
-        let preset_text = self.rules_for(Surface::Launcher).any(|r| matches!(r, Rule::PresetText(_)));
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        let preset_text = self
+            .rules_for(Surface::Launcher)
+            .any(|r| matches!(r, Rule::PresetText(_)));
         let takes_text = self.alias_takes_text();
         let mut applied = Vec::new();
         for alias in cleaned {
             let exists = self.rules_for(Surface::Launcher).any(|r| match r {
-                Rule::Keyword(k) | Rule::Alias(k) | Rule::PresetText(k) => k.eq_ignore_ascii_case(&alias),
+                Rule::Keyword(k) | Rule::Alias(k) | Rule::PresetText(k) => {
+                    k.eq_ignore_ascii_case(&alias)
+                }
                 _ => false,
             });
-            if exists { continue; }
+            if exists {
+                continue;
+            }
             let rule = if preset_text {
                 Rule::PresetText(alias.clone())
             } else if takes_text {
@@ -319,8 +413,9 @@ impl Entry {
 
     fn rules_for(&self, surface: Surface) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter_map(move |(rule, only)| {
-            (self.surfaces.contains(&surface) && only.as_ref().is_none_or(|set| set.contains(&surface)))
-                .then_some(rule)
+            (self.surfaces.contains(&surface)
+                && only.as_ref().is_none_or(|set| set.contains(&surface)))
+            .then_some(rule)
         })
     }
 }
@@ -346,9 +441,15 @@ pub(crate) struct ExternalManifestRevision {
 #[cfg(any(windows, test))]
 impl ExternalManifestRevision {
     pub(crate) fn new(raw: &str) -> Self {
-        use std::{hash::{BuildHasher, RandomState}, sync::OnceLock};
+        use std::{
+            hash::{BuildHasher, RandomState},
+            sync::OnceLock,
+        };
         static SEED: OnceLock<RandomState> = OnceLock::new();
-        Self { length: raw.len(), fingerprint: SEED.get_or_init(RandomState::new).hash_one(raw) }
+        Self {
+            length: raw.len(),
+            fingerprint: SEED.get_or_init(RandomState::new).hash_one(raw),
+        }
     }
 
     pub(crate) fn matches(&self, raw: &str) -> bool {
@@ -358,11 +459,20 @@ impl ExternalManifestRevision {
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeclarationRun { Process, Window }
+pub(crate) enum DeclarationRun {
+    Process,
+    Window,
+}
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeclarationState { NotDeclared, Disabled, Hidden, Effective, Unavailable }
+pub(crate) enum DeclarationState {
+    NotDeclared,
+    Disabled,
+    Hidden,
+    Effective,
+    Unavailable,
+}
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,7 +524,9 @@ pub(crate) struct ExternalDeclarationSnapshot {
 impl ExternalDeclarationSnapshot {
     #[cfg(windows)]
     pub(crate) fn load(&self) -> Res<Vec<ExternalActionDeclaration>> {
-        self.project(&crate::plugin_import::read_preflight_declaration_manifest(&self.root)?)
+        self.project(&crate::plugin_import::read_preflight_declaration_manifest(
+            &self.root,
+        )?)
     }
 
     fn project(&self, raw: &str) -> Res<Vec<ExternalActionDeclaration>> {
@@ -436,49 +548,61 @@ impl ExternalDeclarationSnapshot {
             let parsed = entry(action, &package.id, &self.root)?;
             let requires_url = parsed.needs_url_payload();
             let registered = self.registered_ids.contains(&parsed.id);
-            let project_surface = |surface: Surface, visibility: Option<bool>| -> Res<DeclarationSurface> {
-                let mut rules = Vec::new();
-                let mut supported_rules = Vec::new();
-                for rule in parsed.rules_for(surface) {
-                    let label = match rule {
-                        Rule::Keyword(value) => DeclarationRule::Keyword(value.clone()),
-                        Rule::Regex(_, capture) => DeclarationRule::Regex { capture: *capture },
-                        Rule::Url => DeclarationRule::Url,
-                        Rule::Any => DeclarationRule::AnyText,
-                        Rule::Input(InputKind::None) => DeclarationRule::NoInput,
-                        Rule::Input(InputKind::Image) => DeclarationRule::Image,
-                        Rule::Files(FileRule::Any) => DeclarationRule::Files,
-                        _ => return Err("外部插件匹配规则不受支持。".into()),
-                    };
-                    let supported = match label {
-                        // Pick only acquires text, file groups and confirmed
-                        // empty selections. Opening a local image is separate.
-                        DeclarationRule::Image => surface == Surface::Launcher && !requires_url,
-                        DeclarationRule::Files | DeclarationRule::NoInput => !requires_url,
-                        _ => true,
-                    };
-                    if supported && !supported_rules.contains(&label) {
-                        supported_rules.push(label.clone());
+            let project_surface =
+                |surface: Surface, visibility: Option<bool>| -> Res<DeclarationSurface> {
+                    let mut rules = Vec::new();
+                    let mut supported_rules = Vec::new();
+                    for rule in parsed.rules_for(surface) {
+                        let label = match rule {
+                            Rule::Keyword(value) => DeclarationRule::Keyword(value.clone()),
+                            Rule::Regex(_, capture) => DeclarationRule::Regex { capture: *capture },
+                            Rule::Url => DeclarationRule::Url,
+                            Rule::Any => DeclarationRule::AnyText,
+                            Rule::Input(InputKind::None) => DeclarationRule::NoInput,
+                            Rule::Input(InputKind::Image) => DeclarationRule::Image,
+                            Rule::Files(FileRule::Any) => DeclarationRule::Files,
+                            _ => return Err("外部插件匹配规则不受支持。".into()),
+                        };
+                        let supported = match label {
+                            // Pick only acquires text, file groups and confirmed
+                            // empty selections. Opening a local image is separate.
+                            DeclarationRule::Image => surface == Surface::Launcher && !requires_url,
+                            DeclarationRule::Files | DeclarationRule::NoInput => !requires_url,
+                            _ => true,
+                        };
+                        if supported && !supported_rules.contains(&label) {
+                            supported_rules.push(label.clone());
+                        }
+                        if !rules.contains(&label) {
+                            rules.push(label);
+                        }
                     }
-                    if !rules.contains(&label) {
-                        rules.push(label);
-                    }
-                }
-                let state = if rules.is_empty() {
-                    DeclarationState::NotDeclared
-                } else if !self.enabled {
-                    DeclarationState::Disabled
-                } else if !registered || supported_rules.is_empty() || visibility.is_none() {
-                    DeclarationState::Unavailable
-                } else if visibility == Some(false) {
-                    DeclarationState::Hidden
-                } else {
-                    DeclarationState::Effective
+                    let state = if rules.is_empty() {
+                        DeclarationState::NotDeclared
+                    } else if !self.enabled {
+                        DeclarationState::Disabled
+                    } else if !registered || supported_rules.is_empty() || visibility.is_none() {
+                        DeclarationState::Unavailable
+                    } else if visibility == Some(false) {
+                        DeclarationState::Hidden
+                    } else {
+                        DeclarationState::Effective
+                    };
+                    Ok(DeclarationSurface {
+                        state,
+                        rules,
+                        supported_rules,
+                    })
                 };
-                Ok(DeclarationSurface { state, rules, supported_rules })
+            let visibility = |index: usize| {
+                self.visibility[index].map(|package_visible| {
+                    package_visible
+                        && self
+                            .action_visibility
+                            .get(&parsed.id)
+                            .is_none_or(|choices| choices[index])
+                })
             };
-            let visibility = |index: usize| self.visibility[index].map(|package_visible|
-                package_visible && self.action_visibility.get(&parsed.id).is_none_or(|choices| choices[index]));
             let home = project_surface(Surface::Launcher, visibility(0))?;
             let pick = project_surface(Surface::Selection, visibility(1))?;
             let run = match parsed.run {
@@ -506,7 +630,10 @@ pub(crate) const VISIBILITY_FILE: &str = "plugin-visibility.json";
 enum EnabledState {
     #[default]
     Missing,
-    Saved { raw: String, values: BTreeMap<String, bool> },
+    Saved {
+        raw: String,
+        values: BTreeMap<String, bool>,
+    },
     Invalid,
 }
 impl EnabledState {
@@ -515,7 +642,9 @@ impl EnabledState {
         {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
         }
         metadata.file_type().is_file()
     }
@@ -527,7 +656,9 @@ impl EnabledState {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
             Err(error) => return Err(error.to_string()),
         };
-        if !Self::regular(&meta) { return Err("插件启停配置必须是普通文件。".into()); }
+        if !Self::regular(&meta) {
+            return Err("插件启停配置必须是普通文件。".into());
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -541,8 +672,12 @@ impl EnabledState {
             return Err("插件启停配置必须是普通文件。".into());
         }
         let mut raw = Vec::new();
-        file.take(MANIFEST_MAX + 1).read_to_end(&mut raw).map_err(|error| error.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+        file.take(MANIFEST_MAX + 1)
+            .read_to_end(&mut raw)
+            .map_err(|error| error.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX {
+            return Err("插件启停配置超过 128 KiB。".into());
+        }
         let raw = String::from_utf8(raw).map_err(|_| "插件启停配置必须是 UTF-8。")?;
         let values = parse_enabled_state_json(&raw)?;
         Ok(Self::Saved { raw, values })
@@ -572,8 +707,8 @@ pub(crate) struct EnabledUpdate<'a> {
 #[cfg(any(windows, test))]
 impl EnabledUpdate<'_> {
     fn verify(&self, user: &Path) -> Res<()> {
-        let live = EnabledState::read(user)
-            .map_err(|error| format!("无法核对插件启停配置：{error}"))?;
+        let live =
+            EnabledState::read(user).map_err(|error| format!("无法核对插件启停配置：{error}"))?;
         if live.revision()? != self.expected {
             return Err("插件启停配置已在外部修改，请先刷新插件。".into());
         }
@@ -600,7 +735,9 @@ struct HiddenSurfaces {
     hide_selection: bool,
 }
 
-fn is_false(value: &bool) -> bool { !*value }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Default)]
 enum Visibility {
@@ -622,25 +759,41 @@ impl Visibility {
             Err(error) => return Err(error.to_string()),
         };
         let mut raw = String::new();
-        file.take(MANIFEST_MAX + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        file.take(MANIFEST_MAX + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MANIFEST_MAX {
+            return Err("插件入口配置超过 128 KiB。".into());
+        }
         let hidden: BTreeMap<String, HiddenSurfaces> =
             serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if hidden.keys().any(|id| !ident(id) && !id.split_once('/').is_some_and(|(package, action)| {
-            ident(package) && !action.is_empty() && action.len() <= 289 && !action.chars().any(char::is_control)
-        })) { return Err("插件入口配置的 ID 无效。".into()); }
+        if hidden.keys().any(|id| {
+            !ident(id)
+                && !id.split_once('/').is_some_and(|(package, action)| {
+                    ident(package)
+                        && !action.is_empty()
+                        && action.len() <= 289
+                        && !action.chars().any(char::is_control)
+                })
+        }) {
+            return Err("插件入口配置的 ID 无效。".into());
+        }
         Ok(Self::Saved { raw, hidden })
     }
 
     fn allows(&self, plugin: &str, surface: Surface) -> bool {
-        if plugin.is_empty() { return true; }
+        if plugin.is_empty() {
+            return true;
+        }
         match self {
             Self::Missing => true,
             Self::Invalid => false,
-            Self::Saved { hidden, .. } => hidden.get(plugin).is_none_or(|visibility| match surface {
-                Surface::Launcher => !visibility.hide_launcher,
-                Surface::Selection => !visibility.hide_selection,
-            }),
+            Self::Saved { hidden, .. } => {
+                hidden.get(plugin).is_none_or(|visibility| match surface {
+                    Surface::Launcher => !visibility.hide_launcher,
+                    Surface::Selection => !visibility.hide_selection,
+                })
+            }
         }
     }
 
@@ -664,16 +817,29 @@ pub(crate) struct TranslationBinding {
 impl TranslationBinding {
     pub(crate) fn from_settings(settings: &Settings) -> Option<Self> {
         let id = settings.translation_provider_id();
-        if id.trim().is_empty() || settings.target_language.trim().is_empty() { return None; }
-        let mut matching = settings.translation_providers().filter(|provider| provider.id.eq_ignore_ascii_case(id));
+        if id.trim().is_empty() || settings.target_language.trim().is_empty() {
+            return None;
+        }
+        let mut matching = settings
+            .translation_providers()
+            .filter(|provider| provider.id.eq_ignore_ascii_case(id));
         let provider = matching.next()?;
-        if matching.next().is_some() || provider.endpoint().is_err() { return None; }
-        Some(Self { provider: provider.clone(), instructions: settings.translation().system_prompt,
-            host: !settings.uses_legacy_translation() })
+        if matching.next().is_some() || provider.endpoint().is_err() {
+            return None;
+        }
+        Some(Self {
+            provider: provider.clone(),
+            instructions: settings.translation().system_prompt,
+            host: !settings.uses_legacy_translation(),
+        })
     }
 
     pub(crate) fn plugin(settings: &Settings) -> &'static str {
-        if settings.uses_legacy_translation() { ANYWHERE } else { "" }
+        if settings.uses_legacy_translation() {
+            ANYWHERE
+        } else {
+            ""
+        }
     }
 }
 
@@ -754,7 +920,9 @@ impl HomeShortcutText {
                 return Self::AlternateKeyword(keyword.clone());
             }
         }
-        if input.is_empty() { return Self::Empty; }
+        if input.is_empty() {
+            return Self::Empty;
+        }
         match rule {
             Rule::Keyword(_) => Self::KeywordTail,
             Rule::Regex(_, Some(group)) => Self::RegexCapture(*group),
@@ -892,7 +1060,8 @@ pub(crate) fn read(path: &Path) -> Res<String> {
 
 pub(crate) fn read_bounded(reader: impl Read) -> Res<String> {
     let mut raw = vec![];
-    reader.take(MANIFEST_MAX + 1)
+    reader
+        .take(MANIFEST_MAX + 1)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
     if raw.len() as u64 > MANIFEST_MAX {
@@ -997,7 +1166,9 @@ fn entry(a: &ActionDef, id: &str, root: &Path) -> Res<Entry> {
     {
         return Err("动作需要有效 ID、名称、入口和匹配规则。".into());
     }
-    if let Some(preview) = &a.preview { preview.validate()?; }
+    if let Some(preview) = &a.preview {
+        preview.validate()?;
+    }
     let mut rules = vec![];
     for r in &a.matchers {
         let rule = compile_rule(r)?;
@@ -1068,52 +1239,94 @@ fn builtin_entry(plugin: &str, title: String, keyword: &str, run: Run, featured:
 
 #[cfg(windows)]
 pub(crate) fn shortcut_template_keyword_conflicts(settings: &Settings, row: usize) -> bool {
-    let Some(draft) = settings.shortcuts.get(row) else { return true; };
+    let Some(draft) = settings.shortcuts.get(row) else {
+        return true;
+    };
     let keyword = draft.keyword.as_str();
     let folded = keyword.to_lowercase();
     // Settings::parse uses Unicode-lowercased primary keys. The actual host
     // Keyword rule uses ASCII-insensitive equality; never treat fuzzy matches
     // or matches from a Selection-only rule as duplicate launcher triggers.
     keyword.eq_ignore_ascii_case("sys")
-        || settings.presets.iter().any(|preset| preset.keyword.to_lowercase() == folded)
-        || settings.shortcuts.iter().enumerate().any(|(other, shortcut)| {
-            other != row && (shortcut.keyword.to_lowercase() == folded
-                || shortcut.matchers.iter().take(12).any(|rule| {
-                    rule.kind == RuleKind::Keyword
-                        && rule.surfaces.as_ref().is_none_or(|surfaces| surfaces.contains(&Surface::Launcher))
-                        && rule.value.as_deref().is_some_and(|value| value.len() <= 80 && keyword.eq_ignore_ascii_case(value))
-                }))
-        })
+        || settings
+            .presets
+            .iter()
+            .any(|preset| preset.keyword.to_lowercase() == folded)
+        || settings
+            .shortcuts
+            .iter()
+            .enumerate()
+            .any(|(other, shortcut)| {
+                other != row
+                    && (shortcut.keyword.to_lowercase() == folded
+                        || shortcut.matchers.iter().take(12).any(|rule| {
+                            rule.kind == RuleKind::Keyword
+                                && rule
+                                    .surfaces
+                                    .as_ref()
+                                    .is_none_or(|surfaces| surfaces.contains(&Surface::Launcher))
+                                && rule.value.as_deref().is_some_and(|value| {
+                                    value.len() <= 80 && keyword.eq_ignore_ascii_case(value)
+                                })
+                        }))
+            })
 }
 
 const SHORTCUT_FILE_MAX_COUNT: usize = 4;
 
 fn shortcut_disk_path(path: &Path) -> bool {
-    let Some(raw) = path.to_str() else { return false; };
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        let Some(Component::Prefix(prefix)) = path.components().next() else { return false; };
-        let Some(prefix_text) = prefix.as_os_str().to_str() else { return false; };
-        path.is_absolute() && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        let Some(prefix_text) = prefix.as_os_str().to_str() else {
+            return false;
+        };
+        path.is_absolute()
+            && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
             && !raw[prefix_text.len()..].contains(':')
-            && !path.components().any(|part| matches!(part, Component::ParentDir))
+            && !path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
     }
     #[cfg(not(windows))]
     {
         // Windows is the only host for this selection route. Allow owned POSIX test paths.
-        !raw.contains(':') && path.is_absolute() && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        !raw.contains(':')
+            && path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
     }
 }
 
-fn shortcut_paths<'a>(input: &'a HostInput, kinds: &[ShellItemKind], extensions: &[String]) -> Option<&'a [PathBuf]> {
+fn shortcut_paths<'a>(
+    input: &'a HostInput,
+    kinds: &[ShellItemKind],
+    extensions: &[String],
+) -> Option<&'a [PathBuf]> {
     let paths = input.as_files()?;
-    (!paths.is_empty() && paths.len() <= SHORTCUT_FILE_MAX_COUNT && paths.len() == kinds.len()
-        && paths.iter().zip(kinds).all(|(path, kind)| *kind == ShellItemKind::File
-            && shortcut_disk_path(path)
-            && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
-                extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))))
-        .then_some(paths)
+    (!paths.is_empty()
+        && paths.len() <= SHORTCUT_FILE_MAX_COUNT
+        && paths.len() == kinds.len()
+        && paths.iter().zip(kinds).all(|(path, kind)| {
+            *kind == ShellItemKind::File
+                && shortcut_disk_path(path)
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        extensions
+                            .iter()
+                            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                    })
+        }))
+    .then_some(paths)
 }
 
 #[cfg(any(windows, test))]
@@ -1121,7 +1334,8 @@ impl Match {
     // Format only the selected Home row. The matching pass already picked the
     // rule and extracted its text; never interpret that text as UI copy.
     pub(crate) fn home_shortcut_usage(&self) -> Option<String> {
-        let (MatchRule::HomeShortcut(input), Run::Shortcut(command)) = (&self.rule, &self.run) else {
+        let (MatchRule::HomeShortcut(input), Run::Shortcut(command)) = (&self.rule, &self.run)
+        else {
             return None;
         };
         let effect = if !command.use_input {
@@ -1131,7 +1345,9 @@ impl Match {
             match input {
                 HomeShortcutText::Empty => EMPTY.into(),
                 HomeShortcutText::AlternateKeyword(_) if self.input.is_empty() => EMPTY.into(),
-                HomeShortcutText::KeywordTail | HomeShortcutText::AlternateKeyword(_) => "传入关键字后的文字".into(),
+                HomeShortcutText::KeywordTail | HomeShortcutText::AlternateKeyword(_) => {
+                    "传入关键字后的文字".into()
+                }
                 HomeShortcutText::WholeText => "传入整段匹配文字".into(),
                 HomeShortcutText::RegexWholeInput => "传入整段输入，不限于正则命中部分".into(),
                 HomeShortcutText::RegexCapture(0) => "传入正则完整命中的文字".into(),
@@ -1139,7 +1355,11 @@ impl Match {
                 HomeShortcutText::Url => "传入完整网址".into(),
             }
         };
-        let confirm = if command.confirm { "执行前确认" } else { "不经确认直接执行" };
+        let confirm = if command.confirm {
+            "执行前确认"
+        } else {
+            "不经确认直接执行"
+        };
         let (label, keyword) = match input {
             HomeShortcutText::AlternateKeyword(keyword) => ("附加关键字", keyword),
             _ => ("关键字", &command.keyword),
@@ -1147,16 +1367,27 @@ impl Match {
         // A hand-edited config can have an arbitrarily long keyword or WIN32
         // string terminators. Bound this display without changing matching.
         let mut keyword = keyword.chars();
-        let shown: String = keyword.by_ref().take(48)
-            .map(|c| if c.is_control() { '�' } else { c }).collect();
+        let shown: String = keyword
+            .by_ref()
+            .take(48)
+            .map(|c| if c.is_control() { '�' } else { c })
+            .collect();
         let suffix = if keyword.next().is_some() { "…" } else { "" };
         Some(format!("{label}：{shown}{suffix}\r\n{effect}\r\n{confirm}"))
     }
 
-    pub(crate) fn shortcut_file_paths<'a>(&self, input: &'a HostInput, kinds: &[ShellItemKind]) -> Option<&'a [PathBuf]> {
-        let MatchRule::Files(FileRule::ShortcutExtensions(extensions)) = &self.rule else { return None; };
-        if self.surface != Surface::Selection || self.input_kind != InputKind::FileList
-            || self.plugin != SHORTCUTS || !matches!(self.run, Run::Shortcut(_))
+    pub(crate) fn shortcut_file_paths<'a>(
+        &self,
+        input: &'a HostInput,
+        kinds: &[ShellItemKind],
+    ) -> Option<&'a [PathBuf]> {
+        let MatchRule::Files(FileRule::ShortcutExtensions(extensions)) = &self.rule else {
+            return None;
+        };
+        if self.surface != Surface::Selection
+            || self.input_kind != InputKind::FileList
+            || self.plugin != SHORTCUTS
+            || !matches!(self.run, Run::Shortcut(_))
         {
             return None;
         }
@@ -1184,13 +1415,22 @@ fn shortcut_entry(v: &Shortcut, history_id: Option<String>, errors: &mut Vec<Str
     if !v.file_extensions.is_empty() {
         match core::shortcut_file_extensions(v.file_extensions.iter().map(String::as_str)) {
             Ok(extensions) if core::supported_file_shortcut(Path::new(&v.path)) => {
-                item.rules.push((Rule::Files(FileRule::ShortcutExtensions(extensions)), Some(vec![Surface::Selection])));
+                item.rules.push((
+                    Rule::Files(FileRule::ShortcutExtensions(extensions)),
+                    Some(vec![Surface::Selection]),
+                ));
             }
-            _ => errors.push(format!("快捷指令 {}：面板文件规则仅支持普通后缀及 .ps1 / .exe。", v.name)),
+            _ => errors.push(format!(
+                "快捷指令 {}：面板文件规则仅支持普通后缀及 .ps1 / .exe。",
+                v.name
+            )),
         }
     }
     for rule in v.matchers.iter().take(12) {
-        if matches!(rule.kind, RuleKind::NoInput | RuleKind::Image | RuleKind::Files) {
+        if matches!(
+            rule.kind,
+            RuleKind::NoInput | RuleKind::Image | RuleKind::Files
+        ) {
             errors.push(format!("快捷指令 {}：对象规则只可用于插件清单。", v.name));
             continue;
         }
@@ -1216,7 +1456,9 @@ pub(crate) struct CheckedShortcutSample {
 impl CheckedShortcutSample {
     pub(crate) fn check(draft: &Shortcut, sample: &str) -> Res<Self> {
         let mut inputs = Registry::preview_shortcut(draft, sample)?;
-        if sample.contains(['\r', '\n']) { inputs[0] = None; }
+        if sample.contains(['\r', '\n']) {
+            inputs[0] = None;
+        }
         Ok(Self {
             sample: sample.into(),
             keyword: draft.keyword.clone(),
@@ -1228,8 +1470,11 @@ impl CheckedShortcutSample {
     }
 
     pub(crate) fn input(&self, draft: &Shortcut, sample: &str, surface: Surface) -> Option<&str> {
-        if self.sample != sample || self.keyword != draft.keyword || self.matchers != draft.matchers
-            || self.file_extensions != draft.file_extensions || self.use_input != draft.use_input
+        if self.sample != sample
+            || self.keyword != draft.keyword
+            || self.matchers != draft.matchers
+            || self.file_extensions != draft.file_extensions
+            || self.use_input != draft.use_input
         {
             return None;
         }
@@ -1237,7 +1482,11 @@ impl CheckedShortcutSample {
     }
 
     pub(crate) fn matched_input(&self, surface: Surface) -> Option<&str> {
-        self.inputs[match surface { Surface::Launcher => 0, Surface::Selection => 1 }].as_deref()
+        self.inputs[match surface {
+            Surface::Launcher => 0,
+            Surface::Selection => 1,
+        }]
+        .as_deref()
     }
 }
 
@@ -1245,7 +1494,11 @@ impl CheckedShortcutSample {
 pub(crate) fn launcher_text_query(raw: &str) -> (&str, bool) {
     let query = raw.trim();
     let command_only = query.starts_with('>');
-    let text = if command_only { query.trim_start_matches('>').trim_start() } else { query };
+    let text = if command_only {
+        query.trim_start_matches('>').trim_start()
+    } else {
+        query
+    };
     (text, command_only)
 }
 
@@ -1259,52 +1512,92 @@ pub(crate) fn home_clipboard_question_keyword(text: &str) -> bool {
 #[cfg(any(windows, test))]
 fn exact_text_preset_body<'a>(raw: &'a str, keyword: &str) -> Option<&'a str> {
     let marked = raw.strip_prefix('>')?;
-    if keyword.is_empty() || !marked.get(..keyword.len())?.eq_ignore_ascii_case(keyword) { return None; }
+    if keyword.is_empty() || !marked.get(..keyword.len())?.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
     let tail = marked.get(keyword.len()..)?;
-    if tail.is_empty() { return Some(tail); }
-    tail.chars().next().is_some_and(char::is_whitespace).then(|| tail.trim_start())
+    if tail.is_empty() {
+        return Some(tail);
+    }
+    tail.chars()
+        .next()
+        .is_some_and(char::is_whitespace)
+        .then(|| tail.trim_start())
 }
 
 fn home_translation_body(raw: &str) -> Option<&str> {
-    if raw.contains(['\r', '\n']) { return None; }
+    if raw.contains(['\r', '\n']) {
+        return None;
+    }
     let raw = raw.trim_start();
-    if !raw.get(..3)?.eq_ignore_ascii_case(">fy") { return None; }
+    if !raw.get(..3)?.eq_ignore_ascii_case(">fy") {
+        return None;
+    }
     let after = raw.get(3..)?;
-    if !after.chars().next().is_some_and(char::is_whitespace) { return None; }
+    if !after.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
     let body = after.trim_start();
-    (body.len() <= crate::host_input::MAX_TEXT_BYTES && !body.as_bytes().contains(&0)
-        && !body.trim().is_empty()).then_some(body)
+    (body.len() <= crate::host_input::MAX_TEXT_BYTES
+        && !body.as_bytes().contains(&0)
+        && !body.trim().is_empty())
+    .then_some(body)
 }
 
-pub(crate) fn text_preset_provider<'a>(settings: &'a Settings, id: Option<&str>) -> Res<&'a core::Provider> {
-    let id = id.filter(|s| !s.trim().is_empty()).ok_or("未选择 API 连接。")?;
-    let mut candidates = settings.providers.iter().filter(|p| p.id.eq_ignore_ascii_case(id));
-    let provider = candidates.next().ok_or("找不到绑定的 API 连接，请重新选择。")?;
-    if candidates.next().is_some() { return Err("有同名 API 连接，不能确定发送目标。".into()); }
-    provider.endpoint().map_err(|_| "连接地址或模型名无效，请检查模型连接。".to_owned())?;
+pub(crate) fn text_preset_provider<'a>(
+    settings: &'a Settings,
+    id: Option<&str>,
+) -> Res<&'a core::Provider> {
+    let id = id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("未选择 API 连接。")?;
+    let mut candidates = settings
+        .providers
+        .iter()
+        .filter(|p| p.id.eq_ignore_ascii_case(id));
+    let provider = candidates
+        .next()
+        .ok_or("找不到绑定的 API 连接，请重新选择。")?;
+    if candidates.next().is_some() {
+        return Err("有同名 API 连接，不能确定发送目标。".into());
+    }
+    provider
+        .endpoint()
+        .map_err(|_| "连接地址或模型名无效，请检查模型连接。".to_owned())?;
     Ok(provider)
 }
 
 fn text_preset_entry(p: &Preset, policy: core::TextDispatch) -> Option<Entry> {
     let mut surfaces = Vec::new();
-    if policy.home { surfaces.push(Surface::Launcher); }
-    if policy.super_panel { surfaces.push(Surface::Selection); }
-    if surfaces.is_empty() { return None; }
+    if policy.home {
+        surfaces.push(Surface::Launcher);
+    }
+    if policy.super_panel {
+        surfaces.push(Surface::Selection);
+    }
+    if surfaces.is_empty() {
+        return None;
+    }
     let verb = match policy.mode {
         core::TextDispatchMode::Direct => "直接发送",
         core::TextDispatchMode::Compose => "打开草稿",
     };
     Some(Entry {
         id: anywhere_preset_id(&p.keyword),
-        plugin: ANYWHERE.into(), title: format!("{} · {verb}", p.name),
-        surfaces, rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
-        preview: None, run: Run::TextPreset(p.clone()),
+        plugin: ANYWHERE.into(),
+        title: format!("{} · {verb}", p.name),
+        surfaces,
+        rules: vec![(Rule::PresetText(p.keyword.clone()), None)],
+        preview: None,
+        run: Run::TextPreset(p.clone()),
     })
 }
 
 impl Registry {
     #[cfg(any(windows, test))]
-    pub(crate) fn translation_binding(&self) -> Option<&TranslationBinding> { self.translation.as_ref() }
+    pub(crate) fn translation_binding(&self) -> Option<&TranslationBinding> {
+        self.translation.as_ref()
+    }
 
     #[cfg(any(windows, test))]
     pub(crate) fn preview_shortcut(shortcut: &Shortcut, sample: &str) -> Res<[Option<String>; 2]> {
@@ -1316,34 +1609,66 @@ impl Registry {
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
-        let registry = Self { entries: vec![entry], ..Self::default() };
+        let registry = Self {
+            entries: vec![entry],
+            ..Self::default()
+        };
         let (query, command_only) = launcher_text_query(sample);
         let text = |value: &str| HostInput::text(value).map_err(|error| error.to_string());
-        let home = if query.is_empty() { HostInput::None } else { text(query)? };
+        let home = if query.is_empty() {
+            HostInput::None
+        } else {
+            text(query)?
+        };
         let selection = text(sample)?;
         Ok([
-            registry.query_input(Surface::Launcher, &home, command_only).pop().map(|hit| hit.input),
-            registry.query_pick(&selection, &[]).pop().map(|hit| hit.input),
+            registry
+                .query_input(Surface::Launcher, &home, command_only)
+                .pop()
+                .map(|hit| hit.input),
+            registry
+                .query_pick(&selection, &[])
+                .pop()
+                .map(|hit| hit.input),
         ])
     }
 
     // Only this staged entry is in scope: no disk scan, global ranking, or invocation.
     #[cfg(any(windows, test))]
-    pub(crate) fn preview_text_preset<'a>(settings: &'a Settings, preset: &Preset, sample: &str)
-        -> Res<(&'a core::Provider, [Option<usize>; 2])> {
-        if sample.trim().is_empty() { return Err("请输入要试配的样本文字。".into()); }
-        if preset.web_url.is_some() { return Err("网页预设不使用 API 文字分发。".into()); }
-        let policy = preset.text_dispatch.ok_or("此预设保持原行为，未设置文字分发。")?;
+    pub(crate) fn preview_text_preset<'a>(
+        settings: &'a Settings,
+        preset: &Preset,
+        sample: &str,
+    ) -> Res<(&'a core::Provider, [Option<usize>; 2])> {
+        if sample.trim().is_empty() {
+            return Err("请输入要试配的样本文字。".into());
+        }
+        if preset.web_url.is_some() {
+            return Err("网页预设不使用 API 文字分发。".into());
+        }
+        let policy = preset
+            .text_dispatch
+            .ok_or("此预设保持原行为，未设置文字分发。")?;
         let target = text_preset_provider(settings, preset.provider.as_deref())?;
-        let registry = Self { entries: text_preset_entry(preset, policy).into_iter().collect(), ..Self::default() };
+        let registry = Self {
+            entries: text_preset_entry(preset, policy).into_iter().collect(),
+            ..Self::default()
+        };
         let text = |s: &str| HostInput::text(s).map_err(|e| e.to_string());
         let selection = registry.query_pick(&text(sample)?, &[]).pop();
-        let home = if sample.contains(['\r', '\n']) { None } else {
+        let home = if sample.contains(['\r', '\n']) {
+            None
+        } else {
             let raw = format!(">{} {sample}", preset.keyword);
             let (normalized, command_only) = launcher_text_query(&raw);
-            registry.query_launcher_input(&text(normalized)?, command_only, &raw).pop()
+            registry
+                .query_launcher_input(&text(normalized)?, command_only, &raw)
+                .pop()
         };
-        Ok((target, [home, selection].map(|hit| hit.map(|h| h.input.chars().count()))))
+        Ok((
+            target,
+            [home, selection].map(|hit| hit.map(|h| h.input.chars().count())),
+        ))
     }
 
     pub fn load(settings: &Settings, app_dir: &Path, user_dir: &Path) -> Self {
@@ -1353,7 +1678,8 @@ impl Registry {
             EnabledState::Invalid
         });
         s.visibility = Visibility::read(user_dir).unwrap_or_else(|error| {
-            s.errors.push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
+            s.errors
+                .push(format!("插件入口配置无法读取，已暂停显示插件动作：{error}"));
             Visibility::Invalid
         });
         for raw in [BUILTIN_ANYWHERE, BUILTIN_SHORTCUTS] {
@@ -1374,12 +1700,22 @@ impl Registry {
             run: Run::System,
         });
         for (id, title, run) in [
-            ("core/panel/process-output", "重开快捷指令输出", Run::ReopenProcessOutput { receipt: None }),
-            ("core/panel/conversation", "打开 AI 对话", Run::OpenConversation),
+            (
+                "core/panel/process-output",
+                "重开快捷指令输出",
+                Run::ReopenProcessOutput { receipt: None },
+            ),
+            (
+                "core/panel/conversation",
+                "打开 AI 对话",
+                Run::OpenConversation,
+            ),
             ("core/panel/settings", "打开设置", Run::OpenSettings),
         ] {
             s.entries.push(Entry {
-                id: id.into(), plugin: String::new(), title: title.into(),
+                id: id.into(),
+                plugin: String::new(),
+                title: title.into(),
                 surfaces: vec![Surface::Selection],
                 rules: vec![(Rule::Input(InputKind::None), None)],
                 preview: None,
@@ -1387,21 +1723,58 @@ impl Registry {
             });
         }
         for (id, title, kind, run) in [
-            ("core/object/image", "查看图片信息", InputKind::Image, Run::ObjectDetails),
-            ("core/object/files", "查看文件清单", InputKind::FileList, Run::ObjectDetails),
-            ("core/object/copy-size", "复制图片尺寸", InputKind::Image, Run::CopyObject(ObjectCopy::ImageSize)),
-            (COPY_FILE_PATHS, "复制文件路径", InputKind::FileList, Run::CopyObject(ObjectCopy::FilePaths)),
-            (COPY_FILE_NAMES, "复制文件名", InputKind::FileList, Run::CopyObject(ObjectCopy::FileNames)),
-            ("core/object/reveal", "在资源管理器中定位", InputKind::FileList, Run::RevealLocalFile),
+            (
+                "core/object/image",
+                "查看图片信息",
+                InputKind::Image,
+                Run::ObjectDetails,
+            ),
+            (
+                "core/object/files",
+                "查看文件清单",
+                InputKind::FileList,
+                Run::ObjectDetails,
+            ),
+            (
+                "core/object/copy-size",
+                "复制图片尺寸",
+                InputKind::Image,
+                Run::CopyObject(ObjectCopy::ImageSize),
+            ),
+            (
+                COPY_FILE_PATHS,
+                "复制文件路径",
+                InputKind::FileList,
+                Run::CopyObject(ObjectCopy::FilePaths),
+            ),
+            (
+                COPY_FILE_NAMES,
+                "复制文件名",
+                InputKind::FileList,
+                Run::CopyObject(ObjectCopy::FileNames),
+            ),
+            (
+                "core/object/reveal",
+                "在资源管理器中定位",
+                InputKind::FileList,
+                Run::RevealLocalFile,
+            ),
         ] {
             s.entries.push(Entry {
-                id: id.into(), plugin: String::new(), title: title.into(),
+                id: id.into(),
+                plugin: String::new(),
+                title: title.into(),
                 surfaces: vec![Surface::Launcher, Surface::Selection],
-                rules: vec![(if kind == InputKind::FileList {
-                    Rule::Files(FileRule::Any)
-                } else {
-                    Rule::Input(kind)
-                }, None)], preview: None, run,
+                rules: vec![(
+                    if kind == InputKind::FileList {
+                        Rule::Files(FileRule::Any)
+                    } else {
+                        Rule::Input(kind)
+                    },
+                    None,
+                )],
+                preview: None,
+                run,
             });
         }
         s.entries.push(Entry {
@@ -1425,31 +1798,54 @@ impl Registry {
         if s.enabled(ANYWHERE) {
             // Both composers also support explicit local copy without a provider.
             s.entries.push(Entry {
-                id: ASK_ABOUT_SELECTION.into(), plugin: ANYWHERE.into(), title: "带上选区提问…".into(),
-                surfaces: vec![Surface::Selection], rules: vec![(Rule::Input(InputKind::Text), None)],
-                preview: None, run: Run::AskAboutSelection,
+                id: ASK_ABOUT_SELECTION.into(),
+                plugin: ANYWHERE.into(),
+                title: "带上选区提问…".into(),
+                surfaces: vec![Surface::Selection],
+                rules: vec![(Rule::Input(InputKind::Text), None)],
+                preview: None,
+                run: Run::AskAboutSelection,
             });
             s.entries.push(Entry {
-                id: HOME_CLIPBOARD_QUESTION.into(), plugin: ANYWHERE.into(), title: "用剪贴板背景提问…".into(),
-                surfaces: vec![Surface::Launcher], rules: vec![(Rule::HomeClipboardQuestion, None)],
-                preview: None, run: Run::AskAboutClipboard,
+                id: HOME_CLIPBOARD_QUESTION.into(),
+                plugin: ANYWHERE.into(),
+                title: "用剪贴板背景提问…".into(),
+                surfaces: vec![Surface::Launcher],
+                rules: vec![(Rule::HomeClipboardQuestion, None)],
+                preview: None,
+                run: Run::AskAboutClipboard,
             });
         }
         let translation_plugin = TranslationBinding::plugin(settings);
         if translation_plugin.is_empty() || s.enabled(translation_plugin) {
             s.translation = TranslationBinding::from_settings(settings);
             let (home, panel, title, run) = if s.translation.is_some() {
-                (HOME_TRANSLATION, PICK_TRANSLATION, format!("AI 翻译 → {}", settings.target_language), Run::Translation)
+                (
+                    HOME_TRANSLATION,
+                    PICK_TRANSLATION,
+                    format!("AI 翻译 → {}", settings.target_language),
+                    Run::Translation,
+                )
             } else {
-                (HOME_TRANSLATION_SETUP, PICK_TRANSLATION_SETUP, "设置 AI 翻译连接…".into(), Run::ConfigureTranslation)
+                (
+                    HOME_TRANSLATION_SETUP,
+                    PICK_TRANSLATION_SETUP,
+                    "设置 AI 翻译连接…".into(),
+                    Run::ConfigureTranslation,
+                )
             };
             for (id, surface, rule) in [
                 (panel, Surface::Selection, Rule::Any),
                 (home, Surface::Launcher, Rule::HomeTranslation),
             ] {
                 s.entries.push(Entry {
-                    id: id.into(), plugin: translation_plugin.into(), title: title.clone(),
-                    surfaces: vec![surface], rules: vec![(rule, None)], preview: None, run: run.clone(),
+                    id: id.into(),
+                    plugin: translation_plugin.into(),
+                    title: title.clone(),
+                    surfaces: vec![surface],
+                    rules: vec![(rule, None)],
+                    preview: None,
+                    run: run.clone(),
                 });
             }
         }
@@ -1475,10 +1871,13 @@ impl Registry {
             // identity outside the user keyword namespace.
             if !matches!(&s.state, EnabledState::Invalid) {
                 s.entries.push(Entry {
-                    id: PICK_QUICK_WORKBENCH.into(), plugin: SHORTCUTS.into(),
-                    title: "打开快捷指令".into(), surfaces: vec![Surface::Selection],
+                    id: PICK_QUICK_WORKBENCH.into(),
+                    plugin: SHORTCUTS.into(),
+                    title: "打开快捷指令".into(),
+                    surfaces: vec![Surface::Selection],
                     rules: vec![(Rule::Input(InputKind::None), None)],
-                    preview: None, run: Run::OpenQuickWorkbench,
+                    preview: None,
+                    run: Run::OpenQuickWorkbench,
                 });
             }
             let counts = settings.shortcut_history_id_counts();
@@ -1527,8 +1926,9 @@ impl Registry {
                 let problem = match file.symlink_metadata() {
                     Ok(m) if m.is_file() && !m.file_type().is_symlink() => None,
                     Ok(_) => Some("plugin.json 必须是普通文件，不能是链接或目录。".into()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
-                        Some("缺少 plugin.json。请检查是否多解压了一层目录。".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Some("缺少 plugin.json。请检查是否多解压了一层目录。".into())
+                    }
                     Err(e) => Some(format!("无法读取 plugin.json：{e}")),
                 };
                 if let Some(problem) = problem {
@@ -1550,7 +1950,8 @@ impl Registry {
                 };
                 if let Some(id) = id {
                     if reserved.contains(&id) || id.starts_with("qingdock.") {
-                        s.errors.push(format!("{source}：插件 ID 使用了保留前缀或内置 ID。"));
+                        s.errors
+                            .push(format!("{source}：插件 ID 使用了保留前缀或内置 ID。"));
                         continue;
                     }
                     match first_sources.entry(id) {
@@ -1578,7 +1979,9 @@ impl Registry {
             }
         }
         for candidate in discovered {
-            let Discovered { root, manifest: m, .. } = candidate;
+            let Discovered {
+                root, manifest: m, ..
+            } = candidate;
             if ambiguous.contains(&m.id) {
                 continue;
             }
@@ -1586,7 +1989,8 @@ impl Registry {
                 break;
             }
             #[cfg(any(windows, test))]
-            s.external_revisions.insert(m.id.clone(), candidate.revision);
+            s.external_revisions
+                .insert(m.id.clone(), candidate.revision);
             s.package(&m, Some(root.clone()), false);
             if !s.enabled(&m.id) {
                 continue;
@@ -1624,7 +2028,9 @@ impl Registry {
             plugin: String::new(),
             title: "轻坞设置".into(),
             surfaces: vec![Surface::Launcher],
-            rules: ["设置", "settings"].map(|word| (Rule::Keyword(word.into()), None)).into(),
+            rules: ["设置", "settings"]
+                .map(|word| (Rule::Keyword(word.into()), None))
+                .into(),
             preview: None,
             run: Run::OpenSettings,
         });
@@ -1634,8 +2040,14 @@ impl Registry {
                 plugin: ANYWHERE.into(),
                 title: "打开 AI Anywhere 设置".into(),
                 surfaces: vec![Surface::Launcher],
-                rules: vec![(Rule::Regex(Regex::new(r"(?i)\A(?:AI[ ]+)?Anywhere\z")
-                    .expect("built-in Anywhere settings matcher"), None), None)],
+                rules: vec![(
+                    Rule::Regex(
+                        Regex::new(r"(?i)\A(?:AI[ ]+)?Anywhere\z")
+                            .expect("built-in Anywhere settings matcher"),
+                        None,
+                    ),
+                    None,
+                )],
                 preview: None,
                 run: Run::OpenAnywhereSettings,
             });
@@ -1671,11 +2083,19 @@ impl Registry {
             body.push_str("• ");
             // Keep each issue readable; malformed manifests may contain control characters
             // or a very long unexpected field name in the parser diagnostic.
-            body.extend(issue.chars().take(420).map(|ch| if ch.is_control() { ' ' } else { ch }));
+            body.extend(
+                issue
+                    .chars()
+                    .take(420)
+                    .map(|ch| if ch.is_control() { ' ' } else { ch }),
+            );
             body.push('\n');
         }
         if self.errors.len() > MAX_LINES {
-            body.push_str(&format!("另有 {} 条。修正后刷新可查看剩余问题。", self.errors.len() - MAX_LINES));
+            body.push_str(&format!(
+                "另有 {} 条。修正后刷新可查看剩余问题。",
+                self.errors.len() - MAX_LINES
+            ));
         }
         body
     }
@@ -1696,13 +2116,18 @@ impl Registry {
             state.insert(id.into(), !p.enabled);
         }
         let raw = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+        if raw.len() as u64 > MANIFEST_MAX {
+            return Err("插件启停配置超过 128 KiB。".into());
+        }
         Ok(raw)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn prepare_enabled_update(&self, user: &Path, id: &str) -> Res<EnabledUpdate<'_>> {
-        let update = EnabledUpdate { expected: self.state.revision()?, json: self.toggled_json(id)? };
+        let update = EnabledUpdate {
+            expected: self.state.revision()?,
+            json: self.toggled_json(id)?,
+        };
         update.verify(user)?;
         Ok(update)
     }
@@ -1712,7 +2137,8 @@ impl Registry {
     }
 
     pub(crate) fn action_visible(&self, plugin: &str, id: &str, surface: Surface) -> bool {
-        self.plugin_visible(plugin, surface) && (plugin.is_empty() || self.visibility.allows(id, surface))
+        self.plugin_visible(plugin, surface)
+            && (plugin.is_empty() || self.visibility.allows(id, surface))
     }
 
     #[cfg(windows)]
@@ -1726,14 +2152,27 @@ impl Registry {
     }
 
     #[cfg(windows)]
-    pub(crate) fn toggle_visibility(&mut self, user: &Path, plugin: &str, surface: Surface) -> Res<()> {
+    pub(crate) fn toggle_visibility(
+        &mut self,
+        user: &Path,
+        plugin: &str,
+        surface: Surface,
+    ) -> Res<()> {
         self.toggle_visibility_key(user, plugin, plugin, surface)
     }
 
     #[cfg(windows)]
-    pub(crate) fn toggle_action_visibility(&mut self, user: &Path, plugin: &str, id: &str, surface: Surface) -> Res<()> {
-        if !id.contains('/') || !self.entries.iter().any(|item|
-            item.plugin == plugin && item.id == id && item.rules_for(surface).next().is_some())
+    pub(crate) fn toggle_action_visibility(
+        &mut self,
+        user: &Path,
+        plugin: &str,
+        id: &str,
+        surface: Surface,
+    ) -> Res<()> {
+        if !id.contains('/')
+            || !self.entries.iter().any(|item| {
+                item.plugin == plugin && item.id == id && item.rules_for(surface).next().is_some()
+            })
         {
             return Err("动作已改变或不支持此入口。".into());
         }
@@ -1741,8 +2180,18 @@ impl Registry {
     }
 
     #[cfg(windows)]
-    fn toggle_visibility_key(&mut self, user: &Path, plugin: &str, key: &str, surface: Surface) -> Res<()> {
-        if !self.packages.iter().any(|p| p.id == plugin && p.enabled && p.problem.is_none()) {
+    fn toggle_visibility_key(
+        &mut self,
+        user: &Path,
+        plugin: &str,
+        key: &str,
+        surface: Surface,
+    ) -> Res<()> {
+        if !self
+            .packages
+            .iter()
+            .any(|p| p.id == plugin && p.enabled && p.problem.is_none())
+        {
             return Err("请先选择已启用的插件。".into());
         }
         let revision = self.visibility.revision()?;
@@ -1762,9 +2211,13 @@ impl Registry {
             Surface::Launcher => choice.hide_launcher = !choice.hide_launcher,
             Surface::Selection => choice.hide_selection = !choice.hide_selection,
         }
-        if !choice.hide_launcher && !choice.hide_selection { hidden.remove(key); }
+        if !choice.hide_launcher && !choice.hide_selection {
+            hidden.remove(key);
+        }
         let raw = serde_json::to_string_pretty(&hidden).map_err(|e| e.to_string())?;
-        if raw.len() as u64 > MANIFEST_MAX { return Err("插件入口配置超过 128 KiB。".into()); }
+        if raw.len() as u64 > MANIFEST_MAX {
+            return Err("插件入口配置超过 128 KiB。".into());
+        }
         std::fs::create_dir_all(user).map_err(|e| e.to_string())?;
         crate::native::save_json_checked(user, VISIBILITY_FILE, &raw, verify)?;
         self.visibility = Visibility::Saved { raw, hidden };
@@ -1773,13 +2226,22 @@ impl Registry {
 
     #[cfg(any(windows, test))]
     pub(crate) fn visibility_on_disk(user: &Path, plugin: &str, surface: Surface) -> Res<bool> {
-        if plugin.is_empty() { return Ok(true); }
+        if plugin.is_empty() {
+            return Ok(true);
+        }
         Ok(Visibility::read(user)?.allows(plugin, surface))
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn action_visibility_on_disk(user: &Path, plugin: &str, id: &str, surface: Surface) -> Res<bool> {
-        if plugin.is_empty() { return Ok(true); }
+    pub(crate) fn action_visibility_on_disk(
+        user: &Path,
+        plugin: &str,
+        id: &str,
+        surface: Surface,
+    ) -> Res<bool> {
+        if plugin.is_empty() {
+            return Ok(true);
+        }
         let visibility = Visibility::read(user)?;
         Ok(visibility.allows(plugin, surface) && visibility.allows(id, surface))
     }
@@ -1793,19 +2255,28 @@ impl Registry {
     fn action_aliases_on_disk(user: &Path) -> Res<BTreeMap<String, Vec<String>>> {
         let file = match std::fs::File::open(user.join("config.json")) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new())
+            }
             Err(error) => return Err(error.to_string()),
         };
         const MAX_CONFIG: u64 = 2 * 1024 * 1024;
         let mut raw = String::new();
-        file.take(MAX_CONFIG + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
-        if raw.len() as u64 > MAX_CONFIG { return Err("配置文件超过 2 MiB。".into()); }
+        file.take(MAX_CONFIG + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MAX_CONFIG {
+            return Err("配置文件超过 2 MiB。".into());
+        }
         Ok(Settings::parse(&raw)?.action_aliases)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn external_match_is_current(
-        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], user: &Path,
+        hit: &Match,
+        input: &HostInput,
+        kinds: &[ShellItemKind],
+        user: &Path,
     ) -> Res<bool> {
         let root = match &hit.run {
             Run::External { root, .. } | Run::ExternalWindow { root, .. } => root,
@@ -1817,13 +2288,22 @@ impl Registry {
             return Ok(false);
         }
         let file = root.join("plugin.json");
-        if !file.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) { return Ok(false); }
+        if !file
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
+            return Ok(false);
+        }
         Self::external_manifest_matches_for_user(hit, input, kinds, &read(&file)?, user)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn external_manifest_matches_for_user(
-        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], raw: &str, user: &Path,
+        hit: &Match,
+        input: &HostInput,
+        kinds: &[ShellItemKind],
+        raw: &str,
+        user: &Path,
     ) -> Res<bool> {
         let aliases = if hit.surface == Surface::Launcher {
             Some(Self::action_aliases_on_disk(user)?)
@@ -1835,7 +2315,10 @@ impl Registry {
 
     #[cfg(any(windows, test))]
     fn external_manifest_matches_with_aliases(
-        hit: &Match, input: &HostInput, kinds: &[ShellItemKind], raw: &str,
+        hit: &Match,
+        input: &HostInput,
+        kinds: &[ShellItemKind],
+        raw: &str,
         aliases: Option<&BTreeMap<String, Vec<String>>>,
     ) -> Res<bool> {
         let root = match &hit.run {
@@ -1843,39 +2326,54 @@ impl Registry {
             _ => return Ok(false),
         };
         let package = manifest(raw)?;
-        if package.id != hit.plugin { return Ok(false); }
+        if package.id != hit.plugin {
+            return Ok(false);
+        }
         let mut ids = HashSet::new();
         let mut entries = Vec::new();
         for action in &package.actions {
-            if !ids.insert(&action.id) { return Ok(false); }
+            if !ids.insert(&action.id) {
+                return Ok(false);
+            }
             let mut compiled = entry(action, &package.id, root)?;
             if let Some(list) = aliases.and_then(|map| map.get(&compiled.id)) {
                 compiled.apply_action_aliases(list);
             }
             entries.push(compiled);
         }
-        let registry = Self { entries, ..Self::default() };
-        Ok(registry.query_with_kinds(hit.surface, input, false, kinds, None, None).contains(hit))
+        let registry = Self {
+            entries,
+            ..Self::default()
+        };
+        Ok(registry
+            .query_with_kinds(hit.surface, input, false, kinds, None, None)
+            .contains(hit))
     }
 
     pub fn action_supports(&self, id: &str, surface: Surface) -> bool {
-        self.entries.iter().any(|entry| entry.id == id && self.action_visible(&entry.plugin, id, surface)
-            && entry.rules_for(surface).next().is_some())
+        self.entries.iter().any(|entry| {
+            entry.id == id
+                && self.action_visible(&entry.plugin, id, surface)
+                && entry.rules_for(surface).next().is_some()
+        })
     }
     #[cfg(any(windows, test))]
     pub(crate) fn supports_launcher_text(&self, hit: &Match) -> bool {
-        self.entries.iter().any(|entry| entry.id == hit.id && entry.plugin == hit.plugin
-            && entry.supports_launcher_text())
+        self.entries.iter().any(|entry| {
+            entry.id == hit.id && entry.plugin == hit.plugin && entry.supports_launcher_text()
+        })
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn external_process_history_eligible(&self, plugin: &str, action: &str) -> bool {
         // Only a loaded, unambiguous, enabled v1 Process can keep pending
         // credit. Entry visibility is discovery-only, not plugin enablement.
-        self.external_revisions.contains_key(plugin) && self.entries.iter().any(|entry| {
-            entry.plugin == plugin && entry.supports_launcher_text()
-                && matches!(&entry.run, Run::External { action: id, .. } if id == action)
-        })
+        self.external_revisions.contains_key(plugin)
+            && self.entries.iter().any(|entry| {
+                entry.plugin == plugin
+                    && entry.supports_launcher_text()
+                    && matches!(&entry.run, Run::External { action: id, .. } if id == action)
+            })
     }
 
     #[cfg(any(windows, test))]
@@ -1887,38 +2385,76 @@ impl Registry {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn external_manifest_revision(&self, plugin: &str) -> Option<ExternalManifestRevision> {
+    pub(crate) fn external_manifest_revision(
+        &self,
+        plugin: &str,
+    ) -> Option<ExternalManifestRevision> {
         self.external_revisions.get(plugin).copied()
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn external_declaration_snapshot(&self, plugin: &str) -> Res<ExternalDeclarationSnapshot> {
-        let package = self.packages.iter().find(|p| p.id == plugin)
+    pub(crate) fn external_declaration_snapshot(
+        &self,
+        plugin: &str,
+    ) -> Res<ExternalDeclarationSnapshot> {
+        let package = self
+            .packages
+            .iter()
+            .find(|p| p.id == plugin)
             .ok_or("找不到插件。")?;
         let root = package.root.clone().ok_or("这不是外部插件。")?;
-        let revision = self.external_manifest_revision(plugin)
+        let revision = self
+            .external_manifest_revision(plugin)
             .ok_or("插件 ID 存在冲突，无法确认清单声明。")?;
         let visibility = [Surface::Launcher, Surface::Selection].map(|surface| {
-            (!matches!(self.visibility, Visibility::Invalid)).then(|| self.plugin_visible(plugin, surface))
+            (!matches!(self.visibility, Visibility::Invalid))
+                .then(|| self.plugin_visible(plugin, surface))
         });
-        let registered_ids = self.entries.iter().filter(|entry| entry.plugin == plugin)
-            .map(|entry| entry.id.clone()).collect();
-        let action_visibility = self.entries.iter().filter(|entry| entry.plugin == plugin)
-            .map(|entry| (entry.id.clone(), [Surface::Launcher, Surface::Selection]
-                .map(|surface| self.visibility.allows(&entry.id, surface)))).collect();
+        let registered_ids = self
+            .entries
+            .iter()
+            .filter(|entry| entry.plugin == plugin)
+            .map(|entry| entry.id.clone())
+            .collect();
+        let action_visibility = self
+            .entries
+            .iter()
+            .filter(|entry| entry.plugin == plugin)
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    [Surface::Launcher, Surface::Selection]
+                        .map(|surface| self.visibility.allows(&entry.id, surface)),
+                )
+            })
+            .collect();
         Ok(ExternalDeclarationSnapshot {
-            id: plugin.into(), root, revision, enabled: package.enabled, visibility, action_visibility, registered_ids,
+            id: plugin.into(),
+            root,
+            revision,
+            enabled: package.enabled,
+            visibility,
+            action_visibility,
+            registered_ids,
         })
     }
 
     pub(crate) fn action_titles<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = &'a str> {
-        self.entries.iter().filter(move |entry| entry.plugin == plugin)
-            .take(64).map(|entry| entry.title.as_str())
+        self.entries
+            .iter()
+            .filter(move |entry| entry.plugin == plugin)
+            .take(64)
+            .map(|entry| entry.title.as_str())
     }
 
     #[cfg(windows)]
-    pub(crate) fn managed_actions<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = ManagedAction<'a>> {
-        self.entries.iter().filter(move |entry| entry.plugin == plugin && entry.id.contains('/'))
+    pub(crate) fn managed_actions<'a>(
+        &'a self,
+        plugin: &'a str,
+    ) -> impl Iterator<Item = ManagedAction<'a>> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.plugin == plugin && entry.id.contains('/'))
             .map(move |entry| ManagedAction {
                 id: entry.id.as_str(),
                 title: entry.title.as_str(),
@@ -1935,12 +2471,20 @@ impl Registry {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn action_alias_conflict(&self, target_id: &str, aliases: &[String]) -> Option<(String, String)> {
+    pub(crate) fn action_alias_conflict(
+        &self,
+        target_id: &str,
+        aliases: &[String],
+    ) -> Option<(String, String)> {
         for alias in aliases {
             for entry in &self.entries {
-                if entry.id == target_id || !entry.surfaces.contains(&Surface::Launcher) { continue; }
+                if entry.id == target_id || !entry.surfaces.contains(&Surface::Launcher) {
+                    continue;
+                }
                 let clash = entry.rules_for(Surface::Launcher).any(|rule| match rule {
-                    Rule::Keyword(word) | Rule::Alias(word) | Rule::PresetText(word) => word.eq_ignore_ascii_case(alias),
+                    Rule::Keyword(word) | Rule::Alias(word) | Rule::PresetText(word) => {
+                        word.eq_ignore_ascii_case(alias)
+                    }
                     _ => false,
                 });
                 if clash {
@@ -1953,12 +2497,21 @@ impl Registry {
 
     #[cfg(any(windows, test))]
     pub(crate) fn action_hotkey_target(&self, id: &str) -> Option<ActionHotkeyTarget> {
-        let entry = self.entries.iter().find(|entry| entry.id == id && !entry.plugin.is_empty())?;
-        if !self.enabled(&entry.plugin) { return None; }
-        if matches!(entry.run, Run::OpenQuickWorkbench) {
-            return self.quick_workbench_enabled().then_some(ActionHotkeyTarget::OpenQuickWorkbench);
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == id && !entry.plugin.is_empty())?;
+        if !self.enabled(&entry.plugin) {
+            return None;
         }
-        if !entry.surfaces.contains(&Surface::Launcher) || !self.action_visible(&entry.plugin, &entry.id, Surface::Launcher) {
+        if matches!(entry.run, Run::OpenQuickWorkbench) {
+            return self
+                .quick_workbench_enabled()
+                .then_some(ActionHotkeyTarget::OpenQuickWorkbench);
+        }
+        if !entry.surfaces.contains(&Surface::Launcher)
+            || !self.action_visible(&entry.plugin, &entry.id, Surface::Launcher)
+        {
             return None;
         }
         match &entry.run {
@@ -1969,15 +2522,35 @@ impl Registry {
             Run::OpenQuickWorkbench => Some(ActionHotkeyTarget::OpenQuickWorkbench),
             _ => {
                 let query = if let Some(alias) = self.action_aliases(&entry.id).first() {
-                    if entry.alias_takes_text() { format!(">{alias} ") } else { format!(">{alias}") }
-                } else if let Some(word) = entry.rules_for(Surface::Launcher).find_map(|rule| match rule {
-                    Rule::Keyword(word) | Rule::PresetText(word) | Rule::Alias(word) => Some(word.as_str()),
-                    _ => None,
-                }) {
-                    if entry.alias_takes_text() { format!(">{word} ") } else { format!(">{word}") }
-                } else if entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::HomeTranslation)) {
+                    if entry.alias_takes_text() {
+                        format!(">{alias} ")
+                    } else {
+                        format!(">{alias}")
+                    }
+                } else if let Some(word) =
+                    entry
+                        .rules_for(Surface::Launcher)
+                        .find_map(|rule| match rule {
+                            Rule::Keyword(word) | Rule::PresetText(word) | Rule::Alias(word) => {
+                                Some(word.as_str())
+                            }
+                            _ => None,
+                        })
+                {
+                    if entry.alias_takes_text() {
+                        format!(">{word} ")
+                    } else {
+                        format!(">{word}")
+                    }
+                } else if entry
+                    .rules_for(Surface::Launcher)
+                    .any(|rule| matches!(rule, Rule::HomeTranslation))
+                {
                     ">fy ".into()
-                } else if entry.rules_for(Surface::Launcher).any(|rule| matches!(rule, Rule::HomeClipboardQuestion)) {
+                } else if entry
+                    .rules_for(Surface::Launcher)
+                    .any(|rule| matches!(rule, Rule::HomeClipboardQuestion))
+                {
                     "剪贴板".into()
                 } else {
                     ">".into()
@@ -2002,85 +2575,138 @@ impl Registry {
         // dashboard. Ask the actual matcher, including its payload guards.
         let browse = self.query_input(Surface::Launcher, &HostInput::None, true);
         let no_selection = self.query_pick(&HostInput::None, &[]);
-        self.entries.iter().filter(|entry| entry.plugin == plugin).take(64).map(|entry| {
-            let mut lines = vec![entry.title.clone()];
-            for (surface, caption, empty_hits, empty_label) in [
-                (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
-                (Surface::Selection, "超级面板", &no_selection, "无选区"),
-            ] {
-                if !self.action_visible(plugin, &entry.id, surface) {
-                    lines.push(format!("{caption}：已隐藏"));
-                    continue;
-                }
-                let mut rules = Vec::new();
-                for rule in entry.rules_for(surface) {
-                    // Object and input-kind rules return an empty payload.
-                    if entry.needs_url_payload() && matches!(rule, Rule::Input(_) | Rule::Files(_)) {
+        self.entries
+            .iter()
+            .filter(|entry| entry.plugin == plugin)
+            .take(64)
+            .map(|entry| {
+                let mut lines = vec![entry.title.clone()];
+                for (surface, caption, empty_hits, empty_label) in [
+                    (Surface::Launcher, "主页", &browse, "输入 > 浏览"),
+                    (Surface::Selection, "超级面板", &no_selection, "无选区"),
+                ] {
+                    if !self.action_visible(plugin, &entry.id, surface) {
+                        lines.push(format!("{caption}：已隐藏"));
                         continue;
                     }
-                    let label = match rule {
-                        Rule::HomeTranslation => "输入 >fy 加正文并选择动作".into(),
-                        Rule::HomeClipboardQuestion => "搜索「剪贴板」并选择动作".into(),
-                        Rule::Keyword(word) if entry.needs_url_payload() => format!("关键字 {word} 加网址"),
-                        Rule::Keyword(word) => format!("关键字 {word}"),
-                        Rule::Alias(word) => format!("查询别名 {word}"),
-                        Rule::Regex(_, _) if entry.needs_url_payload() => "正则提取有效网址".into(),
-                        Rule::Regex(pattern, capture) => match capture {
-                            Some(group) => format!("正则 {}，取捕获组 {group}", pattern.as_str()),
-                            None => format!("正则 {}", pattern.as_str()),
-                        },
-                        Rule::Url => "有效网页地址".into(),
-                        Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
-                        Rule::Any | Rule::PresetText(_) | Rule::Input(InputKind::Text) => if surface == Surface::Launcher {
-                            "输入文字".into()
-                        } else { "选中文字".into() },
-                        Rule::Featured | Rule::Input(InputKind::None) => continue,
-                        Rule::Input(InputKind::Image) => "图片".into(),
-                        Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => "文件或文件夹".into(),
-                        Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
-                        Rule::Files(FileRule::ShortcutExtensions(exts)) => exts.join(" / "),
-                        #[cfg(test)]
-                        Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
+                    let mut rules = Vec::new();
+                    for rule in entry.rules_for(surface) {
+                        // Object and input-kind rules return an empty payload.
+                        if entry.needs_url_payload()
+                            && matches!(rule, Rule::Input(_) | Rule::Files(_))
+                        {
+                            continue;
+                        }
+                        let label = match rule {
+                            Rule::HomeTranslation => "输入 >fy 加正文并选择动作".into(),
+                            Rule::HomeClipboardQuestion => "搜索「剪贴板」并选择动作".into(),
+                            Rule::Keyword(word) if entry.needs_url_payload() => {
+                                format!("关键字 {word} 加网址")
+                            }
+                            Rule::Keyword(word) => format!("关键字 {word}"),
+                            Rule::Alias(word) => format!("查询别名 {word}"),
+                            Rule::Regex(_, _) if entry.needs_url_payload() => {
+                                "正则提取有效网址".into()
+                            }
+                            Rule::Regex(pattern, capture) => match capture {
+                                Some(group) => {
+                                    format!("正则 {}，取捕获组 {group}", pattern.as_str())
+                                }
+                                None => format!("正则 {}", pattern.as_str()),
+                            },
+                            Rule::Url => "有效网页地址".into(),
+                            Rule::Any if entry.needs_url_payload() => "有效网页地址".into(),
+                            Rule::Any | Rule::PresetText(_) | Rule::Input(InputKind::Text) => {
+                                if surface == Surface::Launcher {
+                                    "输入文字".into()
+                                } else {
+                                    "选中文字".into()
+                                }
+                            }
+                            Rule::Featured | Rule::Input(InputKind::None) => continue,
+                            Rule::Input(InputKind::Image) => "图片".into(),
+                            Rule::Input(InputKind::FileList) | Rule::Files(FileRule::Any) => {
+                                "文件或文件夹".into()
+                            }
+                            Rule::Files(FileRule::Stems) => "带扩展名的文件".into(),
+                            Rule::Files(FileRule::ShortcutExtensions(exts)) => exts.join(" / "),
+                            #[cfg(test)]
+                            Rule::Files(FileRule::Extensions(exts)) => exts.join(" / "),
+                        };
+                        if !rules.contains(&label) {
+                            rules.push(label);
+                        }
+                    }
+                    if empty_hits
+                        .iter()
+                        .any(|hit| hit.id == entry.id && hit.run == entry.run)
+                    {
+                        rules.push(empty_label.into());
+                    }
+                    let conditions = if rules.is_empty() {
+                        "不提供".into()
+                    } else {
+                        rules.join(" / ")
                     };
-                    if !rules.contains(&label) { rules.push(label); }
+                    lines.push(format!("{caption}：{conditions}"));
                 }
-                if empty_hits.iter().any(|hit| hit.id == entry.id && hit.run == entry.run) {
-                    rules.push(empty_label.into());
-                }
-                let conditions = if rules.is_empty() { "不提供".into() } else { rules.join(" / ") };
-                lines.push(format!("{caption}：{conditions}"));
-            }
-            lines.join("\n")
-        }).collect()
+                lines.join("\n")
+            })
+            .collect()
     }
     pub fn enabled(&self, id: &str) -> bool {
         self.packages.iter().any(|p| p.id == id && p.enabled)
     }
     #[cfg(test)]
     pub fn query(&self, surface: Surface, text: &str, command_only: bool) -> Vec<Match> {
-        let Ok(input) = (if text.trim().is_empty() { Ok(HostInput::None) } else { HostInput::text(text) })
-            else { return vec![]; };
+        let Ok(input) = (if text.trim().is_empty() {
+            Ok(HostInput::None)
+        } else {
+            HostInput::text(text)
+        }) else {
+            return vec![];
+        };
         self.query_input(surface, &input, command_only)
     }
     // Recheck only the selected package and its state at authorization time.
     #[cfg(any(windows, test))]
-    pub(crate) fn check_url_sample(root: &Path, state: &str, raw: &str, surface: Surface, input: &HostInput) -> Res<Match> {
+    pub(crate) fn check_url_sample(
+        root: &Path,
+        state: &str,
+        raw: &str,
+        surface: Surface,
+        input: &HostInput,
+    ) -> Res<Match> {
         let state = parse_enabled_state_json(state)?;
         let package = manifest(raw)?;
         if package.id != "example.url-inspect" || state.get(&package.id) != Some(&true) {
             return Err("网址拆解插件未启用。".into());
         }
-        let mut actions = package.actions.iter().filter(|action| action.id == "inspect");
+        let mut actions = package
+            .actions
+            .iter()
+            .filter(|action| action.id == "inspect");
         let action = actions.next().ok_or("网址拆解动作已移除。")?;
         if actions.next().is_some() {
             return Err("网址拆解动作 ID 重复。".into());
         }
         let entry = entry(action, &package.id, root)?;
-        let registry = Self { entries: vec![entry], ..Self::default() };
-        registry.query_input(surface, input, false).pop().ok_or_else(|| "网址拆解动作已不匹配。".into())
+        let registry = Self {
+            entries: vec![entry],
+            ..Self::default()
+        };
+        registry
+            .query_input(surface, input, false)
+            .pop()
+            .ok_or_else(|| "网址拆解动作已不匹配。".into())
     }
 
-    pub fn query_input(&self, surface: Surface, input: &HostInput, command_only: bool) -> Vec<Match> {
+    pub fn query_input(
+        &self,
+        surface: Surface,
+        input: &HostInput,
+        command_only: bool,
+    ) -> Vec<Match> {
         self.query_with_kinds(surface, input, command_only, &[], None, None)
     }
 
@@ -2123,54 +2749,102 @@ impl Registry {
         }
         let mut ids = BTreeMap::new();
         for preset in &settings.presets {
-            *ids.entry(anywhere_preset_id(&preset.keyword)).or_insert(0usize) += 1;
+            *ids.entry(anywhere_preset_id(&preset.keyword))
+                .or_insert(0usize) += 1;
         }
         let mut labels = BTreeMap::new();
         let mut rows = Vec::new();
         for preset in &settings.presets {
-            let Some(dispatch) = preset.text_dispatch else { continue; };
+            let Some(dispatch) = preset.text_dispatch else {
+                continue;
+            };
             let verb = match dispatch.mode {
                 core::TextDispatchMode::Compose => "打开图片草稿",
-                core::TextDispatchMode::Direct if scope == HomeVisionScope::QuestionAndImage => "直接发送图片",
+                core::TextDispatchMode::Direct if scope == HomeVisionScope::QuestionAndImage => {
+                    "直接发送图片"
+                }
                 core::TextDispatchMode::Direct => continue,
             };
-            let Some(target) = settings.question_image_target(preset) else { continue; };
-            let label = format!("{} [{}] · {verb}", identity(&preset.name, 60), identity(&preset.keyword, 26));
+            let Some(target) = settings.question_image_target(preset) else {
+                continue;
+            };
+            let label = format!(
+                "{} [{}] · {verb}",
+                identity(&preset.name, 60),
+                identity(&preset.keyword, 26)
+            );
             let key = label.to_lowercase();
             *labels.entry(key.clone()).or_insert(0usize) += 1;
-            rows.push((label, key, anywhere_preset_id(&preset.keyword), preset, target));
+            rows.push((
+                label,
+                key,
+                anywhere_preset_id(&preset.keyword),
+                preset,
+                target,
+            ));
         }
         // Check ambiguity before filtering so a hidden collision cannot become
         // actionable just because a filter matched text outside the label.
         let filter = filter.trim().to_lowercase();
-        let mut rows = rows.into_iter().filter_map(|(label, key, id, preset, target)| {
-            if ids.get(&id) != Some(&1) || labels.get(&key) != Some(&1)
-                || !self.action_visible(ANYWHERE, &id, Surface::Launcher) { return None; }
-            // A pasted draft may authorize only its original exact matches.
-            // Intersect before taking the ranked shortlist, so ungranted
-            // history cannot take one of the permitted slots.
-            if frozen.is_some_and(|grants| !grants.iter().any(|grant|
-                grant.id == id && &grant.preset == preset && grant.target == target))
-            {
-                return None;
-            }
-            let rank = if filter.is_empty() { 0 } else {
-                let keyword = preset.keyword.to_lowercase();
-                let name = preset.name.to_lowercase();
-                if keyword == filter { 0 }
-                else if name == filter { 1 }
-                else if key.contains(&filter) || name.contains(&filter) || keyword.contains(&filter) { 2 }
-                else { return None; }
-            };
-            Some((rank, (label, id, preset, target)))
-        }).collect::<Vec<_>>();
+        let mut rows = rows
+            .into_iter()
+            .filter_map(|(label, key, id, preset, target)| {
+                if ids.get(&id) != Some(&1)
+                    || labels.get(&key) != Some(&1)
+                    || !self.action_visible(ANYWHERE, &id, Surface::Launcher)
+                {
+                    return None;
+                }
+                // A pasted draft may authorize only its original exact matches.
+                // Intersect before taking the ranked shortlist, so ungranted
+                // history cannot take one of the permitted slots.
+                if frozen.is_some_and(|grants| {
+                    !grants.iter().any(|grant| {
+                        grant.id == id && &grant.preset == preset && grant.target == target
+                    })
+                }) {
+                    return None;
+                }
+                let rank = if filter.is_empty() {
+                    0
+                } else {
+                    let keyword = preset.keyword.to_lowercase();
+                    let name = preset.name.to_lowercase();
+                    if keyword == filter {
+                        0
+                    } else if name == filter {
+                        1
+                    } else if key.contains(&filter)
+                        || name.contains(&filter)
+                        || keyword.contains(&filter)
+                    {
+                        2
+                    } else {
+                        return None;
+                    }
+                };
+                Some((rank, (label, id, preset, target)))
+            })
+            .collect::<Vec<_>>();
         // Exact filter tiers still take precedence. With no filter (typed
         // question), every admitted preset shares the same match tier.
-        rows.sort_by_cached_key(|(rank, (_, _, preset, _))|
-            (*rank, crate::launcher_history::sort_key(recent(preset), 0)));
+        rows.sort_by_cached_key(|(rank, (_, _, preset, _))| {
+            (*rank, crate::launcher_history::sort_key(recent(preset), 0))
+        });
         // Clone only the shortlisted presets, not all saved system prompts.
-        rows.into_iter().take(40).map(|(_, (label, id, preset, target))|
-            (label, HomeVisionMatch { id, preset: preset.clone(), target })).collect()
+        rows.into_iter()
+            .take(40)
+            .map(|(_, (label, id, preset, target))| {
+                (
+                    label,
+                    HomeVisionMatch {
+                        id,
+                        preset: preset.clone(),
+                        target,
+                    },
+                )
+            })
+            .collect()
     }
 
     #[cfg(any(windows, test))]
@@ -2179,31 +2853,63 @@ impl Registry {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn query_quick_workbench(&self, input: &HostInput, command_only: bool) -> Vec<QuickWorkbenchMatch> {
+    pub(crate) fn query_quick_workbench(
+        &self,
+        input: &HostInput,
+        command_only: bool,
+    ) -> Vec<QuickWorkbenchMatch> {
         let kind = input.kind();
         if !self.quick_workbench_enabled() || !matches!(kind, InputKind::None | InputKind::Text) {
             return Vec::new();
         }
-        self.score_entries(QueryScope::QuickWorkbench, input, command_only, &[], None, None)
-            .into_iter().filter_map(|hit| {
-                let Run::Shortcut(command) = &hit.entry.run else { return None; };
-                Some(QuickWorkbenchMatch {
-                    id: hit.entry.id.clone(), score: hit.score, input_kind: kind,
-                    command: command.clone(), input: hit.input.into(),
-                })
-            }).collect()
+        self.score_entries(
+            QueryScope::QuickWorkbench,
+            input,
+            command_only,
+            &[],
+            None,
+            None,
+        )
+        .into_iter()
+        .filter_map(|hit| {
+            let Run::Shortcut(command) = &hit.entry.run else {
+                return None;
+            };
+            Some(QuickWorkbenchMatch {
+                id: hit.entry.id.clone(),
+                score: hit.score,
+                input_kind: kind,
+                command: command.clone(),
+                input: hit.input.into(),
+            })
+        })
+        .collect()
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn query_launcher_input(&self, input: &HostInput, command_only: bool, raw: &str) -> Vec<Match> {
-        let translation_body = if command_only && input.as_text() == Some(launcher_text_query(raw).0) {
-            home_translation_body(raw)
-        } else {
-            None
-        };
+    pub(crate) fn query_launcher_input(
+        &self,
+        input: &HostInput,
+        command_only: bool,
+        raw: &str,
+    ) -> Vec<Match> {
+        let translation_body =
+            if command_only && input.as_text() == Some(launcher_text_query(raw).0) {
+                home_translation_body(raw)
+            } else {
+                None
+            };
         let (normalized, explicit_command) = launcher_text_query(raw);
-        let exact_text = (input.as_text() == Some(normalized)).then_some((raw, command_only && explicit_command));
-        self.query_with_kinds(Surface::Launcher, input, command_only, &[], translation_body, exact_text)
+        let exact_text = (input.as_text() == Some(normalized))
+            .then_some((raw, command_only && explicit_command));
+        self.query_with_kinds(
+            Surface::Launcher,
+            input,
+            command_only,
+            &[],
+            translation_body,
+            exact_text,
+        )
     }
 
     pub(crate) fn query_pick(&self, input: &HostInput, kinds: &[ShellItemKind]) -> Vec<Match> {
@@ -2211,57 +2917,108 @@ impl Registry {
     }
 
     fn query_with_kinds(
-        &self, surface: Surface, input: &HostInput, command_only: bool, kinds: &[ShellItemKind],
-        translation_body: Option<&str>, launcher_exact_text: Option<(&str, bool)>,
+        &self,
+        surface: Surface,
+        input: &HostInput,
+        command_only: bool,
+        kinds: &[ShellItemKind],
+        translation_body: Option<&str>,
+        launcher_exact_text: Option<(&str, bool)>,
     ) -> Vec<Match> {
         let kind = input.kind();
         let t = input.as_text().unwrap_or("").trim();
-        self.score_entries(QueryScope::Host(surface), input, command_only, kinds, translation_body, launcher_exact_text)
-            .into_iter().map(|ScoredEntry { entry, score, input, rule }| Match {
+        self.score_entries(
+            QueryScope::Host(surface),
+            input,
+            command_only,
+            kinds,
+            translation_body,
+            launcher_exact_text,
+        )
+        .into_iter()
+        .map(
+            |ScoredEntry {
+                 entry,
+                 score,
+                 input,
+                 rule,
+             }| Match {
                 id: entry.id.clone(),
                 score,
                 title: entry.title.clone(),
                 plugin: entry.plugin.clone(),
                 // The text may make these eligible, but isn't an input
                 // to either the config page or an external window.
-                input: if matches!(entry.run, Run::ExternalWindow { .. } | Run::ConfigureTranslation) {
+                input: if matches!(
+                    entry.run,
+                    Run::ExternalWindow { .. } | Run::ConfigureTranslation
+                ) {
                     String::new()
                 } else {
                     input.to_owned()
                 },
-                preview: entry.preview.as_ref().and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
+                preview: entry
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.resolve(if input.is_empty() { t } else { input })),
                 input_kind: kind,
                 rule: match (rule, &entry.run) {
                     (Rule::Files(rule), _) => MatchRule::Files(rule.clone()),
-                    (_, Run::Shortcut(command)) if surface == Surface::Launcher && matches!(kind, InputKind::None | InputKind::Text) =>
-                        MatchRule::HomeShortcut(HomeShortcutText::from_winner(rule, input, score, &command.keyword)),
+                    (_, Run::Shortcut(command))
+                        if surface == Surface::Launcher
+                            && matches!(kind, InputKind::None | InputKind::Text) =>
+                    {
+                        MatchRule::HomeShortcut(HomeShortcutText::from_winner(
+                            rule,
+                            input,
+                            score,
+                            &command.keyword,
+                        ))
+                    }
                     _ => MatchRule::Ordinary,
                 },
                 run: entry.run.clone(),
                 surface,
-            }).collect()
+            },
+        )
+        .collect()
     }
 
     fn score_entries<'entry, 'input>(
-        &'entry self, scope: QueryScope, input: &'input HostInput, command_only: bool, kinds: &[ShellItemKind],
-        translation_body: Option<&'input str>, launcher_exact_text: Option<(&'input str, bool)>,
+        &'entry self,
+        scope: QueryScope,
+        input: &'input HostInput,
+        command_only: bool,
+        kinds: &[ShellItemKind],
+        translation_body: Option<&'input str>,
+        launcher_exact_text: Option<(&'input str, bool)>,
     ) -> Vec<ScoredEntry<'entry, 'input>> {
         let surface = scope.rule_surface();
         let kind = input.kind();
         let raw = input.as_text().unwrap_or("");
         let t = raw.trim();
-        let selection_text = if surface == Surface::Selection { raw } else { t };
+        let selection_text = if surface == Surface::Selection {
+            raw
+        } else {
+            t
+        };
         let (head, tail) = core::split_command(t);
         let mut result = vec![];
         for a in &self.entries {
             let visible = match scope {
                 QueryScope::Host(surface) => self.action_visible(&a.plugin, &a.id, surface),
                 #[cfg(any(windows, test))]
-                QueryScope::QuickWorkbench => a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_)),
+                QueryScope::QuickWorkbench => {
+                    a.plugin == SHORTCUTS && matches!(a.run, Run::Shortcut(_))
+                }
             };
-            if !visible || !a.surfaces.contains(&surface)
-                || (command_only && a.plugin.is_empty() && !matches!(a.run, Run::Translation | Run::ConfigureTranslation))
-                || (matches!(a.run, Run::RevealLocalFile) && crate::local_reveal::candidate(input).is_none())
+            if !visible
+                || !a.surfaces.contains(&surface)
+                || (command_only
+                    && a.plugin.is_empty()
+                    && !matches!(a.run, Run::Translation | Run::ConfigureTranslation))
+                || (matches!(a.run, Run::RevealLocalFile)
+                    && crate::local_reveal::candidate(input).is_none())
             {
                 continue;
             }
@@ -2307,13 +3064,17 @@ impl Registry {
                         // quotes, nested markers, whitespace and other aliases.
                         let body = if surface == Surface::Launcher && explicit_command {
                             exact_text_preset_body(exact, keyword)
-                        } else { None };
+                        } else {
+                            None
+                        };
                         if let Some(body) = body {
                             (!body.trim().is_empty()).then_some((EXACT_KEYWORD_SCORE, body))
                         } else {
                             let score = match surface {
                                 Surface::Selection => 65,
-                                Surface::Launcher if head.eq_ignore_ascii_case(keyword) => EXACT_KEYWORD_SCORE,
+                                Surface::Launcher if head.eq_ignore_ascii_case(keyword) => {
+                                    EXACT_KEYWORD_SCORE
+                                }
                                 Surface::Launcher => 25,
                             };
                             Some((score, exact))
@@ -2328,12 +3089,21 @@ impl Registry {
                         selection_text,
                     )),
                     Rule::HomeTranslation => translation_body.map(|body| (125, body)),
-                    Rule::HomeClipboardQuestion if surface == Surface::Launcher && kind == InputKind::Text
-                        && home_clipboard_question_keyword(t) => Some((110, "")),
+                    Rule::HomeClipboardQuestion
+                        if surface == Surface::Launcher
+                            && kind == InputKind::Text
+                            && home_clipboard_question_keyword(t) =>
+                    {
+                        Some((110, ""))
+                    }
                     // The generic text copy should not displace an existing text
                     // action as the initial selection unless explicitly pinned.
                     Rule::Input(InputKind::Text) if kind == InputKind::Text && !t.is_empty() => {
-                        let score = if matches!(a.run, Run::AskAboutSelection) { 63 } else { 64 };
+                        let score = if matches!(a.run, Run::AskAboutSelection) {
+                            63
+                        } else {
+                            64
+                        };
                         Some((score, ""))
                     }
                     Rule::Input(k) if *k == kind && kind != InputKind::Text => Some((105, "")),
@@ -2358,14 +3128,21 @@ impl Registry {
                     (Run::ConfigureTranslation, QueryScope::Host(Surface::Selection)) => score - 8,
                     _ => score,
                 };
-                result.push(ScoredEntry { entry: a, score, input, rule });
+                result.push(ScoredEntry {
+                    entry: a,
+                    score,
+                    input,
+                    rule,
+                });
             }
         }
         // An actually eligible existing exact keyword keeps its established meaning.
         // Do not treat broad, fuzzy, or currently invisible rules as collisions.
         if result.iter().any(|m| m.score == EXACT_KEYWORD_SCORE) {
             if translation_body.is_some() {
-                result.retain(|m| m.entry.id != HOME_TRANSLATION && m.entry.id != HOME_TRANSLATION_SETUP);
+                result.retain(|m| {
+                    m.entry.id != HOME_TRANSLATION && m.entry.id != HOME_TRANSLATION_SETUP
+                });
             }
             if matches!(scope, QueryScope::Host(Surface::Launcher)) {
                 result.retain(|m| m.entry.id != HOME_CLIPBOARD_QUESTION);
@@ -2373,15 +3150,19 @@ impl Registry {
         }
         // A legacy sys shortcut overrides only the exact launcher command.
         // Keep this ahead of pin scoring and keep filesystem validation in execution.
-        if matches!(scope, QueryScope::Host(Surface::Launcher)) && head.eq_ignore_ascii_case("sys")
+        if matches!(scope, QueryScope::Host(Surface::Launcher))
+            && head.eq_ignore_ascii_case("sys")
             && result.iter().any(|m| match &m.entry.run {
-                Run::Shortcut(shortcut) => shortcut.keyword.eq_ignore_ascii_case("sys")
-                    && !shortcut.name.trim().is_empty()
-                    && core::supported_shortcut(Path::new(&shortcut.path)),
+                Run::Shortcut(shortcut) => {
+                    shortcut.keyword.eq_ignore_ascii_case("sys")
+                        && !shortcut.name.trim().is_empty()
+                        && core::supported_shortcut(Path::new(&shortcut.path))
+                }
                 _ => false,
             })
         {
-            result.retain(|m| m.entry.id != SYSTEM_RESOURCE || !matches!(&m.entry.run, Run::System));
+            result
+                .retain(|m| m.entry.id != SYSTEM_RESOURCE || !matches!(&m.entry.run, Run::System));
         }
         result.sort_by_key(|m| std::cmp::Reverse(m.score));
         result
@@ -2457,11 +3238,17 @@ pub(crate) fn extract_manifest_id_for_conflict(raw: &str) -> Option<String> {
 
 /// Shared UTF-8 JSON policy for discovery, import and execution checks.
 pub(crate) fn parse_enabled_state_json(raw: &str) -> Res<BTreeMap<String, bool>> {
-    if raw.len() as u64 > MANIFEST_MAX { return Err("插件启停配置超过 128 KiB。".into()); }
+    if raw.len() as u64 > MANIFEST_MAX {
+        return Err("插件启停配置超过 128 KiB。".into());
+    }
     let json = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    serde_json::from_str(json).map_err(|error| format!(
-        "插件启停配置不是有效的启停映射（第 {} 行，第 {} 列）。", error.line(), error.column(),
-    ))
+    serde_json::from_str(json).map_err(|error| {
+        format!(
+            "插件启停配置不是有效的启停映射（第 {} 行，第 {} 列）。",
+            error.line(),
+            error.column(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2473,31 +3260,48 @@ mod tests {
         let registry = Registry::load(&settings, dir, dir);
         for query in ["设置", "settings"] {
             let input = HostInput::text(query).unwrap();
-            assert!(registry.query_input(Surface::Launcher, &input, false).iter().any(|hit|
-                hit.plugin.is_empty() && hit.run == Run::OpenSettings));
+            assert!(registry
+                .query_input(Surface::Launcher, &input, false)
+                .iter()
+                .any(|hit| hit.plugin.is_empty() && hit.run == Run::OpenSettings));
         }
-        assert!(!registry.query_input(Surface::Launcher, &HostInput::None, false)
-            .iter().any(|hit| hit.run == Run::OpenSettings));
+        assert!(!registry
+            .query_input(Surface::Launcher, &HostInput::None, false)
+            .iter()
+            .any(|hit| hit.run == Run::OpenSettings));
         let anywhere = HostInput::text("AI Anywhere").unwrap();
-        assert!(registry.query_input(Surface::Launcher, &anywhere, false).iter()
+        assert!(registry
+            .query_input(Surface::Launcher, &anywhere, false)
+            .iter()
             .any(|hit| hit.plugin == ANYWHERE && hit.run == Run::OpenAnywhereSettings));
-        assert!(!registry.query_pick(&anywhere, &[]).iter()
+        assert!(!registry
+            .query_pick(&anywhere, &[])
+            .iter()
             .any(|hit| hit.run == Run::OpenAnywhereSettings));
     }
 
     #[test]
     fn shortcut_trial_uses_checked_surface_input_and_latest_program_fields() {
-        let settings = Settings::parse(r#"{"Shortcuts":[
+        let settings = Settings::parse(
+            r#"{"Shortcuts":[
             {"Name":"回显","Keyword":"echo","Path":"old.ps1","UseInput":true,"Confirm":false}
-        ]}"#).unwrap();
+        ]}"#,
+        )
+        .unwrap();
         let mut draft = settings.shortcuts[0].clone();
         let sample = "echo 苹果";
         let checked = CheckedShortcutSample::check(&draft, sample).unwrap();
         draft.path = "new.ps1".into();
         draft.args = vec!["--trial".into()];
 
-        assert_eq!(checked.input(&draft, sample, Surface::Launcher), Some("苹果"));
-        assert_eq!(checked.input(&draft, sample, Surface::Selection), Some(sample));
+        assert_eq!(
+            checked.input(&draft, sample, Surface::Launcher),
+            Some("苹果")
+        );
+        assert_eq!(
+            checked.input(&draft, sample, Surface::Selection),
+            Some(sample)
+        );
         assert_eq!(checked.input(&draft, "echo 梨", Surface::Selection), None);
         draft.use_input = false;
         assert_eq!(checked.input(&draft, sample, Surface::Selection), None);
@@ -2536,11 +3340,14 @@ mod tests {
 
     #[test]
     fn shortcut_files_require_the_entire_owned_batch_and_do_not_change_text() {
-        let settings = Settings::parse(r#"{"Shortcuts":[
+        let settings = Settings::parse(
+            r#"{"Shortcuts":[
             {"Name":"Typed","Keyword":"typed","Path":"fixture.ps1","Confirm":false,"UseInput":true,
              "FileExtensions":[".PNG","jpg","png"]},
             {"Name":"Text only","Keyword":"legacy","Path":"fixture.cmd"}
-        ]}"#).unwrap();
+        ]}"#,
+        )
+        .unwrap();
         assert_eq!(settings.shortcuts[0].file_extensions, ["jpg", "png"]);
         assert!(settings.shortcuts[1].file_extensions.is_empty());
         let root = Path::new("synthetic-shortcut-files");
@@ -2548,7 +3355,11 @@ mod tests {
         let typed = format!("{SHORTCUTS}/typed");
         let legacy = format!("{SHORTCUTS}/legacy");
         let local = |name: &str| {
-            let root = if cfg!(windows) { Path::new(r"C:\QingDock-Fixture") } else { Path::new("/qingdock-fixture") };
+            let root = if cfg!(windows) {
+                Path::new(r"C:\QingDock-Fixture")
+            } else {
+                Path::new("/qingdock-fixture")
+            };
             root.join(name)
         };
         use ShellItemKind::{File, Folder, Unknown};
@@ -2556,40 +3367,82 @@ mod tests {
         let input = HostInput::files(ordered.clone()).unwrap();
         let hits = registry.query_pick(&input, &[File, File]);
         let hit = hits.iter().find(|m| m.id == typed).unwrap();
-        assert_eq!(hit.shortcut_file_paths(&input, &[File, File]), Some(ordered.as_slice()));
+        assert_eq!(
+            hit.shortcut_file_paths(&input, &[File, File]),
+            Some(ordered.as_slice())
+        );
         assert!(hit.input.is_empty() && hits.iter().all(|m| m.id != legacy));
-        for kinds in [&[][..], &[File][..], &[File, Folder][..], &[Unknown, File][..]] {
-            assert!(registry.query_pick(&input, kinds).iter().all(|m| m.id != typed));
+        for kinds in [
+            &[][..],
+            &[File][..],
+            &[File, Folder][..],
+            &[Unknown, File][..],
+        ] {
+            assert!(registry
+                .query_pick(&input, kinds)
+                .iter()
+                .all(|m| m.id != typed));
             assert!(hit.shortcut_file_paths(&input, kinds).is_none());
         }
         let wrong = HostInput::files(vec![local("good.png"), local("wrong.pdf")]).unwrap();
-        let too_many = HostInput::files((0..5).map(|i| local(&format!("{i}.png"))).collect()).unwrap();
-        assert!(registry.query_pick(&wrong, &[File, File]).iter().all(|m| m.id != typed));
-        assert!(registry.query_pick(&too_many, &[File; 5]).iter().all(|m| m.id != typed));
-        assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|m| m.id != typed));
-        assert!(registry.query_pick(&HostInput::None, &[]).iter().all(|m| m.id != typed));
+        let too_many =
+            HostInput::files((0..5).map(|i| local(&format!("{i}.png"))).collect()).unwrap();
+        assert!(registry
+            .query_pick(&wrong, &[File, File])
+            .iter()
+            .all(|m| m.id != typed));
+        assert!(registry
+            .query_pick(&too_many, &[File; 5])
+            .iter()
+            .all(|m| m.id != typed));
+        assert!(registry
+            .query_input(Surface::Launcher, &input, false)
+            .iter()
+            .all(|m| m.id != typed));
+        assert!(registry
+            .query_pick(&HostInput::None, &[])
+            .iter()
+            .all(|m| m.id != typed));
         let text = HostInput::text(" 中文 原文 ").unwrap();
-        assert!(registry.query_pick(&text, &[]).iter().any(|m| m.id == typed && m.input == " 中文 原文 "));
-        for (script, extensions) in [("fixture.cmd", r#"["png"]"#), ("fixture.exe", r#"["*"]"#), ("fixture.exe", r#"["lnk"]"#)] {
+        assert!(registry
+            .query_pick(&text, &[])
+            .iter()
+            .any(|m| m.id == typed && m.input == " 中文 原文 "));
+        for (script, extensions) in [
+            ("fixture.cmd", r#"["png"]"#),
+            ("fixture.exe", r#"["*"]"#),
+            ("fixture.exe", r#"["lnk"]"#),
+        ] {
             assert!(Settings::parse(&format!(r#"{{"Shortcuts":[{{"Name":"Invalid","Keyword":"bad","Path":"{script}","FileExtensions":{extensions}}}]}}"#)).is_err());
         }
         #[cfg(windows)]
         {
-            let network = HostInput::files(vec![PathBuf::from(r"\\example.invalid\fixture\not-local.png")]).unwrap();
-            assert!(registry.query_pick(&network, &[File]).iter().all(|m| m.id != typed));
+            let network = HostInput::files(vec![PathBuf::from(
+                r"\\example.invalid\fixture\not-local.png",
+            )])
+            .unwrap();
+            assert!(registry
+                .query_pick(&network, &[File])
+                .iter()
+                .all(|m| m.id != typed));
         }
     }
 
     #[test]
     fn draft_preview_uses_runtime_url_priority() {
-        let shortcut: Shortcut = serde_json::from_str(r#"{
+        let shortcut: Shortcut = serde_json::from_str(
+            r#"{
             "Name":"Fixture","Keyword":"sample","Path":"",
             "Match":[{"Kind":"Regex","Value":"^https://example[.]invalid/(.+)$","Capture":1},
                      {"Kind":"Url"}]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let url = "https://example.invalid/fixture";
-        assert_eq!(Registry::preview_shortcut(&shortcut, url).unwrap(),
-            [Some(url.to_owned()), Some(url.to_owned())]);
+        assert_eq!(
+            Registry::preview_shortcut(&shortcut, url).unwrap(),
+            [Some(url.to_owned()), Some(url.to_owned())]
+        );
     }
 
     fn fixture() -> (PathBuf, Registry) {
@@ -2638,10 +3491,15 @@ mod tests {
         assert_eq!(declared[0].title, declared[1].title);
         assert_ne!(declared[0].id, declared[1].id);
         assert_eq!(declared[0].run, DeclarationRun::Process);
-        assert_eq!(declared[0].home.rules, [
-            RuleLabel::Keyword("report".into()), RuleLabel::Regex { capture: Some(1) },
-            RuleLabel::Files, RuleLabel::Image,
-        ]);
+        assert_eq!(
+            declared[0].home.rules,
+            [
+                RuleLabel::Keyword("report".into()),
+                RuleLabel::Regex { capture: Some(1) },
+                RuleLabel::Files,
+                RuleLabel::Image,
+            ]
+        );
         assert_eq!(declared[0].home.rules, declared[0].home.supported_rules);
         assert_eq!(declared[0].pick.rules, [RuleLabel::Files]);
         assert_eq!(declared[0].home.state, State::Disabled);
@@ -2651,45 +3509,84 @@ mod tests {
         assert!(declared[1].pick.supported_rules.is_empty());
         assert_eq!(declared[1].pick.state, State::Disabled);
         assert!(!registry.action_supports(report, Surface::Launcher));
-        assert!(!registry.query(Surface::Launcher, "report example", false)
-            .iter().any(|hit| hit.id == report));
+        assert!(!registry
+            .query(Surface::Launcher, "report example", false)
+            .iter()
+            .any(|hit| hit.id == report));
         assert!(registry.action_catalog(id).is_empty());
 
         std::fs::write(root.join(ENABLED_FILE), registry.toggled_json(id).unwrap()).unwrap();
-        std::fs::write(root.join(VISIBILITY_FILE), r#"{"fixture.declared":{"HideSelection":true}}"#).unwrap();
+        std::fs::write(
+            root.join(VISIBILITY_FILE),
+            r#"{"fixture.declared":{"HideSelection":true}}"#,
+        )
+        .unwrap();
         let registry = load();
-        let declared = registry.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        let declared = registry
+            .external_declaration_snapshot(id)
+            .unwrap()
+            .project(&read(&file).unwrap())
+            .unwrap();
         assert_eq!(declared[0].home.state, State::Effective);
         assert_eq!(declared[0].pick.state, State::Hidden);
         assert_eq!(declared[1].pick.state, State::Unavailable);
         assert_eq!(declared[2].pick.state, State::Hidden);
-        assert_eq!(registry.query(Surface::Launcher, "report example", false)
-            .into_iter().find(|hit| hit.id == report).unwrap().input, "example");
+        assert_eq!(
+            registry
+                .query(Surface::Launcher, "report example", false)
+                .into_iter()
+                .find(|hit| hit.id == report)
+                .unwrap()
+                .input,
+            "example"
+        );
 
         let input = HostInput::text("report example").unwrap();
-        let former = registry.query_launcher_input(&input, false, "report example")
-            .into_iter().find(|hit| hit.id == report).unwrap();
-        std::fs::write(root.join(VISIBILITY_FILE),
-            r#"{"fixture.declared/report":{"HideLauncher":true}}"#).unwrap();
+        let former = registry
+            .query_launcher_input(&input, false, "report example")
+            .into_iter()
+            .find(|hit| hit.id == report)
+            .unwrap();
+        std::fs::write(
+            root.join(VISIBILITY_FILE),
+            r#"{"fixture.declared/report":{"HideLauncher":true}}"#,
+        )
+        .unwrap();
         let hidden = load();
-        let declared = hidden.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        let declared = hidden
+            .external_declaration_snapshot(id)
+            .unwrap()
+            .project(&read(&file).unwrap())
+            .unwrap();
         assert_eq!(declared[0].home.state, State::Hidden);
         assert_eq!(declared[0].pick.state, State::Effective);
         assert_eq!(declared[2].pick.state, State::Effective);
-        assert!(!hidden.query_launcher_input(&input, false, "report example").iter().any(|hit| hit.id == report));
+        assert!(!hidden
+            .query_launcher_input(&input, false, "report example")
+            .iter()
+            .any(|hit| hit.id == report));
         assert!(!Registry::external_match_is_current(&former, &input, &[], &root).unwrap());
 
         std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
         let registry = load();
-        let declared = registry.external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap();
+        let declared = registry
+            .external_declaration_snapshot(id)
+            .unwrap()
+            .project(&read(&file).unwrap())
+            .unwrap();
         assert_eq!(declared[2].pick.state, State::Effective);
-        let window = registry.query(Surface::Selection, "private sample", false)
-            .into_iter().find(|hit| hit.id == "fixture.declared/ready").unwrap();
+        let window = registry
+            .query(Surface::Selection, "private sample", false)
+            .into_iter()
+            .find(|hit| hit.id == "fixture.declared/ready")
+            .unwrap();
         assert!(window.input.is_empty());
         assert!(matches!(window.run, Run::ExternalWindow { args, .. } if args == ["fixed-only"]));
         let path_group = HostInput::files(vec![root.join("two.txt"), root.join("one")]).unwrap();
         let hits = registry.query_pick(&path_group, &[ShellItemKind::File, ShellItemKind::Folder]);
-        assert!(hits.iter().any(|hit| hit.id == report && hit.input.is_empty()));
+        assert!(hits
+            .iter()
+            .any(|hit| hit.id == report && hit.input.is_empty()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2711,19 +3608,39 @@ mod tests {
         manifest["Actions"][0]["Title"] = serde_json::json!("Changed");
         std::fs::write(&file, manifest.to_string()).unwrap();
         assert!(!initial_revision.matches(&manifest.to_string()));
-        assert!(snapshot.project(&read(&file).unwrap()).unwrap_err().contains("刷新"));
-        assert_eq!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap()[0].title, "Changed");
+        assert!(snapshot
+            .project(&read(&file).unwrap())
+            .unwrap_err()
+            .contains("刷新"));
+        assert_eq!(
+            load()
+                .external_declaration_snapshot(id)
+                .unwrap()
+                .project(&read(&file).unwrap())
+                .unwrap()[0]
+                .title,
+            "Changed"
+        );
 
         manifest = original.clone();
         let duplicate = manifest["Actions"][0].clone();
         manifest["Actions"].as_array_mut().unwrap().push(duplicate);
         std::fs::write(&file, manifest.to_string()).unwrap();
-        assert!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).unwrap_err().contains("重复"));
+        assert!(load()
+            .external_declaration_snapshot(id)
+            .unwrap()
+            .project(&read(&file).unwrap())
+            .unwrap_err()
+            .contains("重复"));
 
         manifest = original.clone();
         manifest["Actions"][0]["Match"] = serde_json::json!([{"Kind":"Regex","Value":"[bad"}]);
         std::fs::write(&file, manifest.to_string()).unwrap();
-        assert!(load().external_declaration_snapshot(id).unwrap().project(&read(&file).unwrap()).is_err());
+        assert!(load()
+            .external_declaration_snapshot(id)
+            .unwrap()
+            .project(&read(&file).unwrap())
+            .is_err());
 
         manifest = original.clone();
         manifest["ApiVersion"] = serde_json::json!(2);
@@ -2748,15 +3665,17 @@ mod tests {
         let id = "fixture.collision";
         let sibling = "fixture.distinct";
         let untouched = "fixture.unrelated";
-        let manifest = |id: &str, program: &str| serde_json::json!({
-            "ApiVersion": 1, "Id": id, "Name": "同名插件", "Version": "1",
-            "Actions": [
-                { "Id": "process", "Title": "同名进程", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
-                  "Run": {"Kind": "Process", "Path": program}},
-                { "Id": "window", "Title": "同名窗口", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
-                  "Run": {"Kind": "Window", "Path": program, "Args": ["static-only"]}},
-            ],
-        });
+        let manifest = |id: &str, program: &str| {
+            serde_json::json!({
+                "ApiVersion": 1, "Id": id, "Name": "同名插件", "Version": "1",
+                "Actions": [
+                    { "Id": "process", "Title": "同名进程", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
+                      "Run": {"Kind": "Process", "Path": program}},
+                    { "Id": "window", "Title": "同名窗口", "Surfaces": ["Launcher", "Selection"], "Match": [{"Kind": "AnyText"}],
+                      "Run": {"Kind": "Window", "Path": program, "Args": ["static-only"]}},
+                ],
+            })
+        };
         let owned = root.join("plugins/owned");
         let shadow = root.join("bundled-plugins/shadow");
         let distinct = root.join("plugins/distinct");
@@ -2771,23 +3690,34 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("plugin.json"), value.to_string()).unwrap();
         }
-        let enabled = r#"{"fixture.collision":true,"fixture.distinct":true,"fixture.unrelated":true}"#;
+        let enabled =
+            r#"{"fixture.collision":true,"fixture.distinct":true,"fixture.unrelated":true}"#;
         let visibility = r#"{"fixture.collision":{"HideLauncher":false,"HideSelection":false}}"#;
         std::fs::write(root.join(ENABLED_FILE), enabled).unwrap();
         std::fs::write(root.join(VISIBILITY_FILE), visibility).unwrap();
         let load = || Registry::load(&Settings::default(), &root, &root);
         let input = HostInput::text("known fixture input").unwrap();
-        let surfaces = |registry: &Registry| [
-            registry.query_input(Surface::Launcher, &input, false),
-            registry.query_pick(&input, &[]),
-        ];
+        let surfaces = |registry: &Registry| {
+            [
+                registry.query_input(Surface::Launcher, &input, false),
+                registry.query_pick(&input, &[]),
+            ]
+        };
         let original = load();
         let original_hits = surfaces(&original);
         for hits in &original_hits {
-            let process = hits.iter().find(|hit| hit.id == "fixture.collision/process").unwrap();
-            let window = hits.iter().find(|hit| hit.id == "fixture.collision/window").unwrap();
+            let process = hits
+                .iter()
+                .find(|hit| hit.id == "fixture.collision/process")
+                .unwrap();
+            let window = hits
+                .iter()
+                .find(|hit| hit.id == "fixture.collision/window")
+                .unwrap();
             assert!(matches!(&process.run, Run::External { root, .. } if root == &owned));
-            assert!(matches!(&window.run, Run::ExternalWindow { root, args, .. } if root == &owned && args == &["static-only"]));
+            assert!(
+                matches!(&window.run, Run::ExternalWindow { root, args, .. } if root == &owned && args == &["static-only"])
+            );
         }
 
         std::fs::create_dir_all(&shadow).unwrap();
@@ -2802,9 +3732,15 @@ mod tests {
                 let quarantined = load();
                 for (hits, stale) in surfaces(&quarantined).iter().zip(&original_hits) {
                     assert!(hits.iter().all(|hit| hit.plugin != id));
-                    assert!(stale.iter().filter(|hit| hit.plugin == id).all(|receipt| !hits.contains(receipt)));
+                    assert!(stale
+                        .iter()
+                        .filter(|hit| hit.plugin == id)
+                        .all(|receipt| !hits.contains(receipt)));
                     for distinct_id in [sibling, untouched] {
-                        assert_eq!(hits.iter().filter(|hit| hit.plugin == distinct_id).count(), 2);
+                        assert_eq!(
+                            hits.iter().filter(|hit| hit.plugin == distinct_id).count(),
+                            2
+                        );
                     }
                 }
                 assert!(quarantined.enabled(ANYWHERE) && quarantined.enabled(SHORTCUTS));
@@ -2813,8 +3749,12 @@ mod tests {
                 assert!(quarantined.external_declaration_snapshot(id).is_err());
                 assert!(quarantined.action_catalog(id).is_empty());
                 assert!(quarantined.prepare_enabled_update(&root, id).is_err());
-                assert!(!quarantined.action_supports("fixture.collision/process", Surface::Launcher));
-                assert!(!quarantined.action_supports("fixture.collision/window", Surface::Selection));
+                assert!(
+                    !quarantined.action_supports("fixture.collision/process", Surface::Launcher)
+                );
+                assert!(
+                    !quarantined.action_supports("fixture.collision/window", Surface::Selection)
+                );
                 let diagnostic = quarantined.issue_details();
                 assert!(diagnostic.contains("插件 ID 重复"));
                 assert!(diagnostic.contains("plugins/owned"));
@@ -2822,7 +3762,10 @@ mod tests {
                 assert_eq!(read(&root.join(ENABLED_FILE)).unwrap(), enabled);
                 assert_eq!(read(&root.join(VISIBILITY_FILE)).unwrap(), visibility);
                 std::fs::remove_file(&duplicate).unwrap();
-                assert!(surfaces(&quarantined).iter().flatten().all(|hit| hit.plugin != id));
+                assert!(surfaces(&quarantined)
+                    .iter()
+                    .flatten()
+                    .all(|hit| hit.plugin != id));
                 let refreshed = load();
                 assert!(refreshed.enabled(id));
                 assert_eq!(surfaces(&refreshed), original_hits);
@@ -2830,10 +3773,17 @@ mod tests {
             std::fs::remove_dir(dir).unwrap();
         }
         // Resolving an ambiguity never enables an originally disabled ID.
-        let disabled_config = enabled.replace(r#""fixture.collision":true"#, r#""fixture.collision":false"#);
+        let disabled_config = enabled.replace(
+            r#""fixture.collision":true"#,
+            r#""fixture.collision":false"#,
+        );
         std::fs::write(root.join(ENABLED_FILE), &disabled_config).unwrap();
         std::fs::create_dir(&shadow).unwrap();
-        std::fs::write(shadow.join("plugin.json"), manifest(id, "different.exe").to_string()).unwrap();
+        std::fs::write(
+            shadow.join("plugin.json"),
+            manifest(id, "different.exe").to_string(),
+        )
+        .unwrap();
         let quarantined = load();
         assert!(quarantined.external_declaration_snapshot(id).is_err());
         assert_eq!(read(&root.join(ENABLED_FILE)).unwrap(), disabled_config);
@@ -2841,35 +3791,70 @@ mod tests {
         let disabled = load();
         assert!(!disabled.enabled(id));
         assert!(disabled.external_declaration_snapshot(id).is_ok());
-        assert!(surfaces(&disabled).iter().flatten().all(|hit| hit.plugin != id));
+        assert!(surfaces(&disabled)
+            .iter()
+            .flatten()
+            .all(|hit| hit.plugin != id));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn pick_quick_workbench_is_only_a_confirmed_empty_visible_shortcuts_entry() {
         let (root, default) = fixture();
-        let matches = |registry: &Registry| registry.query_pick(&HostInput::None, &[])
-            .into_iter().filter(|hit| hit.id == PICK_QUICK_WORKBENCH).collect::<Vec<_>>();
+        let matches = |registry: &Registry| {
+            registry
+                .query_pick(&HostInput::None, &[])
+                .into_iter()
+                .filter(|hit| hit.id == PICK_QUICK_WORKBENCH)
+                .collect::<Vec<_>>()
+        };
         let rows = matches(&default);
         assert!(matches!(rows.as_slice(), [hit] if hit.plugin == SHORTCUTS
             && hit.surface == Surface::Selection && hit.input_kind == InputKind::None
             && hit.input.is_empty() && matches!(hit.run, Run::OpenQuickWorkbench)));
         for (input, kinds) in [
             (HostInput::text("打开快捷指令").unwrap(), vec![]),
-            (HostInput::image(crate::host_input::ImageMetadata::new(
-                2, 1, crate::host_input::ImageFormat::Dib).unwrap()), vec![]),
-            (HostInput::files(vec![root.join("fixture.txt")]).unwrap(), vec![ShellItemKind::File]),
+            (
+                HostInput::image(
+                    crate::host_input::ImageMetadata::new(
+                        2,
+                        1,
+                        crate::host_input::ImageFormat::Dib,
+                    )
+                    .unwrap(),
+                ),
+                vec![],
+            ),
+            (
+                HostInput::files(vec![root.join("fixture.txt")]).unwrap(),
+                vec![ShellItemKind::File],
+            ),
         ] {
-            assert!(default.query_pick(&input, &kinds).iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
-            assert!(default.query_input(Surface::Launcher, &input, true)
-                .iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+            assert!(default
+                .query_pick(&input, &kinds)
+                .iter()
+                .all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+            assert!(default
+                .query_input(Surface::Launcher, &input, true)
+                .iter()
+                .all(|hit| hit.id != PICK_QUICK_WORKBENCH));
         }
-        assert!(default.query_input(Surface::Launcher, &HostInput::None, true)
-            .iter().all(|hit| hit.id != PICK_QUICK_WORKBENCH));
+        assert!(default
+            .query_input(Surface::Launcher, &HostInput::None, true)
+            .iter()
+            .all(|hit| hit.id != PICK_QUICK_WORKBENCH));
         let load = || Registry::load(&Settings::default(), &root, &root);
-        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        std::fs::write(
+            root.join(VISIBILITY_FILE),
+            r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#,
+        )
+        .unwrap();
         assert_eq!(matches(&load()).len(), 1);
-        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideSelection":true}}"#).unwrap();
+        std::fs::write(
+            root.join(VISIBILITY_FILE),
+            r#"{"qingdock.shortcuts":{"HideSelection":true}}"#,
+        )
+        .unwrap();
         assert!(matches(&load()).is_empty());
         std::fs::remove_file(root.join(VISIBILITY_FILE)).unwrap();
         std::fs::write(root.join(ENABLED_FILE), r#"{"qingdock.shortcuts":false}"#).unwrap();
@@ -2881,7 +3866,10 @@ mod tests {
     #[test]
     fn portable_profile_copy_preserves_legacy_choices_without_opening_targets() {
         use crate::launcher_history::{registered_key, AppHistory};
-        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
 
         const SHORTCUT_ID: &str = "11111111111111111111111111111111";
         const TARGET: &str = r"C:\QingDock-fixture\viewer.exe";
@@ -2890,28 +3878,54 @@ mod tests {
         // A fixed alpha.19-shaped profile. None of the referenced programs
         // exists; Registry checks declarations and applicability, not execution.
         const FILES: &[(&str, &str)] = &[
-            ("config.json", r#"{"PanelGrid":true,"ClipboardFallback":false,"MouseHoldMs":680,
+            (
+                "config.json",
+                r#"{"PanelGrid":true,"ClipboardFallback":false,"MouseHoldMs":680,
                 "Providers":[],"Presets":[],"Shortcuts":[{"HistoryId":"11111111111111111111111111111111",
-                "Name":"合成指令","Keyword":"oldfixture","Path":"scripts/literal.ps1","Confirm":true}]}"#),
-            ("pinned-actions.json", r#"{"Launcher":["qingdock.shortcuts/oldfixture"],
-                "Selection":["fixture.portable/report"]}"#),
-            ("app-history.json", r#"{"recent":["C:\\QingDock-fixture\\viewer.exe"],
+                "Name":"合成指令","Keyword":"oldfixture","Path":"scripts/literal.ps1","Confirm":true}]}"#,
+            ),
+            (
+                "pinned-actions.json",
+                r#"{"Launcher":["qingdock.shortcuts/oldfixture"],
+                "Selection":["fixture.portable/report"]}"#,
+            ),
+            (
+                "app-history.json",
+                r#"{"recent":["C:\\QingDock-fixture\\viewer.exe"],
                 "launcher":["C:\\QingDock-fixture\\viewer.exe"],"panel":["C:\\QingDock-fixture\\viewer.exe"],
                 "used":[{"Registered":["qingdock.shortcuts","11111111111111111111111111111111"]},
-                {"App":"C:\\QingDock-fixture\\viewer.exe"}]}"#),
-            ("plugins-enabled.json", r#"{"qingdock.anywhere":false,"fixture.portable":true}"#),
-            ("plugin-visibility.json", r#"{"fixture.portable":{"HideLauncher":true}}"#),
-            ("plugins/fixture/plugin.json", r#"{"ApiVersion":1,"Id":"fixture.portable",
+                {"App":"C:\\QingDock-fixture\\viewer.exe"}]}"#,
+            ),
+            (
+                "plugins-enabled.json",
+                r#"{"qingdock.anywhere":false,"fixture.portable":true}"#,
+            ),
+            (
+                "plugin-visibility.json",
+                r#"{"fixture.portable":{"HideLauncher":true}}"#,
+            ),
+            (
+                "plugins/fixture/plugin.json",
+                r#"{"ApiVersion":1,"Id":"fixture.portable",
                 "Name":"合成插件","Version":"1","Actions":[{"Id":"report","Title":"合成输出",
                 "Surfaces":["Launcher","Selection"],"Match":[{"Kind":"AnyText"}],
-                "Run":{"Kind":"Process","Path":"not-installed.exe"}}]}"#),
+                "Run":{"Kind":"Process","Path":"not-installed.exe"}}]}"#,
+            ),
         ];
         struct OwnedRoot(PathBuf);
         impl Drop for OwnedRoot {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("qingdock-profile-test-{}-{nonce}", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qingdock-profile-test-{}-{nonce}",
+            std::process::id()
+        ));
         fs::create_dir(&root).unwrap();
         let owned = OwnedRoot(root);
         let old = owned.0.join("old");
@@ -2920,29 +3934,49 @@ mod tests {
             fs::create_dir_all(dir.join("plugins/fixture")).unwrap();
             fs::write(dir.join("portable.flag"), "").unwrap();
         }
-        for &(path, value) in FILES { fs::write(old.join(path), value).unwrap(); }
-        let copy = |path: &str| { fs::copy(old.join(path), new.join(path)).unwrap(); };
-        for &(path, _) in FILES {
-            if !matches!(path, "plugins-enabled.json" | VISIBILITY_FILE) { copy(path); }
+        for &(path, value) in FILES {
+            fs::write(old.join(path), value).unwrap();
         }
-        let settings_from = |root: &Path| Settings::parse(&fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+        let copy = |path: &str| {
+            fs::copy(old.join(path), new.join(path)).unwrap();
+        };
+        for &(path, _) in FILES {
+            if !matches!(path, "plugins-enabled.json" | VISIBILITY_FILE) {
+                copy(path);
+            }
+        }
+        let settings_from = |root: &Path| {
+            Settings::parse(&fs::read_to_string(root.join("config.json")).unwrap()).unwrap()
+        };
         let settings = settings_from(&new);
         assert!(settings.panel_grid && !settings.clipboard_fallback);
         assert_eq!(settings.mouse_hold_ms, 680);
         assert_eq!(settings.shortcuts[0].path, "scripts/literal.ps1");
         assert!(settings.shortcuts[0].confirm);
-        assert_eq!(settings.shortcuts[0].history_id.as_deref(), Some(SHORTCUT_ID));
+        assert_eq!(
+            settings.shortcuts[0].history_id.as_deref(),
+            Some(SHORTCUT_ID)
+        );
 
         let text = HostInput::text("oldfixture 合成文字").unwrap();
-        let action_on = |registry: &Registry, surface| registry.query_input(surface, &text, false)
-            .into_iter().any(|hit| hit.id == ACTION);
+        let action_on = |registry: &Registry, surface| {
+            registry
+                .query_input(surface, &text, false)
+                .into_iter()
+                .any(|hit| hit.id == ACTION)
+        };
         let defaults = Registry::load(&settings, &new, &new);
         assert!(defaults.enabled(ANYWHERE) && !defaults.enabled(PACKAGE));
-        assert!(!action_on(&defaults, Surface::Launcher) && !action_on(&defaults, Surface::Selection));
+        assert!(
+            !action_on(&defaults, Surface::Launcher) && !action_on(&defaults, Surface::Selection)
+        );
         copy("plugins-enabled.json");
         let missing_visibility = Registry::load(&settings, &new, &new);
         assert!(!missing_visibility.enabled(ANYWHERE) && missing_visibility.enabled(PACKAGE));
-        assert!(action_on(&missing_visibility, Surface::Launcher) && action_on(&missing_visibility, Surface::Selection));
+        assert!(
+            action_on(&missing_visibility, Surface::Launcher)
+                && action_on(&missing_visibility, Surface::Selection)
+        );
         copy(VISIBILITY_FILE);
 
         let saved = Registry::load(&settings_from(&old), &old, &old);
@@ -2950,15 +3984,24 @@ mod tests {
         for registry in [&saved, &restored] {
             assert!(registry.errors.is_empty());
             assert!(!registry.enabled(ANYWHERE) && registry.enabled(PACKAGE));
-            assert!(!action_on(registry, Surface::Launcher) && action_on(registry, Surface::Selection));
+            assert!(
+                !action_on(registry, Surface::Launcher) && action_on(registry, Surface::Selection)
+            );
         }
         let pins = Pins::load(&new.join("pinned-actions.json")).unwrap();
         let launcher = restored.query_input(Surface::Launcher, &text, false);
-        let shortcut = launcher.iter().find(|hit| hit.id == "qingdock.shortcuts/oldfixture").unwrap();
-        assert!(pins.pinned(Surface::Launcher, &shortcut.id) && !pins.pinned(Surface::Selection, &shortcut.id));
+        let shortcut = launcher
+            .iter()
+            .find(|hit| hit.id == "qingdock.shortcuts/oldfixture")
+            .unwrap();
+        assert!(
+            pins.pinned(Surface::Launcher, &shortcut.id)
+                && !pins.pinned(Surface::Selection, &shortcut.id)
+        );
         assert!(pins.pinned(Surface::Selection, ACTION) && !pins.pinned(Surface::Launcher, ACTION));
 
-        let history = AppHistory::read(fs::File::open(new.join("app-history.json")).unwrap()).unwrap();
+        let history =
+            AppHistory::read(fs::File::open(new.join("app-history.json")).unwrap()).unwrap();
         let target = Path::new(TARGET);
         assert_eq!(history.recent, [target.to_path_buf()]);
         assert_eq!(history.launcher, history.recent);
@@ -2967,8 +4010,16 @@ mod tests {
         assert_eq!(order.action(registered_key(shortcut).unwrap()), Some(0));
         assert_eq!(order.app(target), Some(1));
         for &(path, value) in FILES {
-            assert_eq!(fs::read(old.join(path)).unwrap().as_slice(), value.as_bytes(), "old fixture changed: {path}");
-            assert_eq!(fs::read(new.join(path)).unwrap().as_slice(), value.as_bytes(), "new fixture changed: {path}");
+            assert_eq!(
+                fs::read(old.join(path)).unwrap().as_slice(),
+                value.as_bytes(),
+                "old fixture changed: {path}"
+            );
+            assert_eq!(
+                fs::read(new.join(path)).unwrap().as_slice(),
+                value.as_bytes(),
+                "new fixture changed: {path}"
+            );
         }
         for dir in [&old, &new] {
             assert!(fs::read(dir.join("portable.flag")).unwrap().is_empty());
@@ -2977,34 +4028,68 @@ mod tests {
 
     #[test]
     fn workbench_has_its_own_scope_but_keeps_quick_command_rules() {
-        let settings = Settings::parse(r#"{"Shortcuts":[
+        let settings = Settings::parse(
+            r#"{"Shortcuts":[
             {"Name":"Mirror","Keyword":"mirror","Path":"fixture.exe","Confirm":true,"UseInput":true}
-        ]}"#).unwrap();
+        ]}"#,
+        )
+        .unwrap();
         let mut registry = Registry::default();
         registry.package(&manifest(BUILTIN_SHORTCUTS).unwrap(), None, true);
-        registry.entries.push(shortcut_entry(&settings.shortcuts[0], None, &mut registry.errors));
+        registry.entries.push(shortcut_entry(
+            &settings.shortcuts[0],
+            None,
+            &mut registry.errors,
+        ));
         // A matching action from outside Quick Commands can never appear here.
-        registry.entries.push(builtin_entry("", "Mirror".into(), "mirror", Run::System, true));
+        registry.entries.push(builtin_entry(
+            "",
+            "Mirror".into(),
+            "mirror",
+            Run::System,
+            true,
+        ));
 
         let input = HostInput::text("MiRrOr  正文 🦊  ").unwrap();
         let workbench = registry.query_quick_workbench(&input, false);
-        let [row] = workbench.as_slice() else { panic!("one Quick Commands row"); };
-        let home = registry.query_input(Surface::Launcher, &input, false).into_iter()
-            .find(|hit| hit.plugin == SHORTCUTS).unwrap();
+        let [row] = workbench.as_slice() else {
+            panic!("one Quick Commands row");
+        };
+        let home = registry
+            .query_input(Surface::Launcher, &input, false)
+            .into_iter()
+            .find(|hit| hit.plugin == SHORTCUTS)
+            .unwrap();
         let pick = registry.query_pick(&input, &[]);
         assert!(pick.iter().any(|hit| hit.plugin == SHORTCUTS));
         assert_eq!(row.command, settings.shortcuts[0]);
-        assert_eq!((row.id.as_str(), row.score, row.input.as_str()),
-            (home.id.as_str(), home.score, "正文 🦊"));
+        assert_eq!(
+            (row.id.as_str(), row.score, row.input.as_str()),
+            (home.id.as_str(), home.score, "正文 🦊")
+        );
         assert_eq!(row.input, home.input);
         assert_eq!(registry.query_quick_workbench(&input, true), workbench);
-        assert_eq!(registry.query_quick_workbench(&HostInput::None, false).len(), 1);
+        assert_eq!(
+            registry
+                .query_quick_workbench(&HostInput::None, false)
+                .len(),
+            1
+        );
 
         registry.visibility = Visibility::Saved {
             raw: String::new(),
-            hidden: BTreeMap::from([(SHORTCUTS.into(), HiddenSurfaces { hide_launcher: true, hide_selection: false })]),
+            hidden: BTreeMap::from([(
+                SHORTCUTS.into(),
+                HiddenSurfaces {
+                    hide_launcher: true,
+                    hide_selection: false,
+                },
+            )]),
         };
-        assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|hit| hit.plugin != SHORTCUTS));
+        assert!(registry
+            .query_input(Surface::Launcher, &input, false)
+            .iter()
+            .all(|hit| hit.plugin != SHORTCUTS));
         assert_eq!(registry.query_pick(&input, &[]), pick);
         assert_eq!(registry.query_quick_workbench(&input, false), workbench);
 
@@ -3066,7 +4151,8 @@ mod tests {
         assert!(find(&restored, home, id).is_some());
         assert!(find(&restored, panel, ANYWHERE).is_some());
         let manifest = root.join("plugins/sample/plugin.json");
-        let mut content: serde_json::Value = serde_json::from_str(&read(&manifest).unwrap()).unwrap();
+        let mut content: serde_json::Value =
+            serde_json::from_str(&read(&manifest).unwrap()).unwrap();
         content["Actions"][0]["Surfaces"] = serde_json::json!(["Launcher"]);
         std::fs::write(&manifest, content.to_string()).unwrap();
         let one_surface = registry();
@@ -3079,7 +4165,10 @@ mod tests {
         assert!(!invalid.errors.is_empty());
         assert!(find(&invalid, home, id).is_none());
         assert!(find(&invalid, panel, ANYWHERE).is_none());
-        assert!(invalid.query(home, "sys", false).iter().any(|hit| hit.id == SYSTEM_RESOURCE));
+        assert!(invalid
+            .query(home, "sys", false)
+            .iter()
+            .any(|hit| hit.id == SYSTEM_RESOURCE));
         assert!(Registry::visibility_on_disk(&root, id, home).is_err());
         assert_eq!(std::fs::read_to_string(&visibility).unwrap(), "invalid");
         std::fs::remove_dir_all(root).unwrap();
@@ -3099,7 +4188,9 @@ mod tests {
         assert!(!r.enabled("example.url-inspect"));
         std::fs::remove_dir_all(root.join("plugins/wrapped")).unwrap();
         std::fs::remove_dir_all(root.join("plugins/broken")).unwrap();
-        assert!(Registry::load(&Settings::default(), &root, &root).errors.is_empty());
+        assert!(Registry::load(&Settings::default(), &root, &root)
+            .errors
+            .is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -3113,7 +4204,10 @@ mod tests {
         assert!(Registry::enabled_on_disk(&root, SHORTCUTS, true).unwrap());
         let plan = missing.prepare_enabled_update(&root, ID).unwrap();
         assert_eq!(plan.expected, None);
-        assert_eq!(parse_enabled_state_json(&plan.json).unwrap().get(ID), Some(&true));
+        assert_eq!(
+            parse_enabled_state_json(&plan.json).unwrap().get(ID),
+            Some(&true)
+        );
 
         std::fs::write(&path, b"{}").unwrap();
         assert!(plan.verify(&root).is_err());
@@ -3128,9 +4222,13 @@ mod tests {
         assert!(loaded.enabled(ID) && Registry::enabled_on_disk(&root, ID, false).unwrap());
         let url = HostInput::text("https://example.invalid/fixture").unwrap();
         assert!(Registry::check_url_sample(
-            &root.join("plugins/sample"), original,
-            include_str!("../assets/sample/url-inspect/plugin.json"), Surface::Launcher, &url,
-        ).is_ok());
+            &root.join("plugins/sample"),
+            original,
+            include_str!("../assets/sample/url-inspect/plugin.json"),
+            Surface::Launcher,
+            &url,
+        )
+        .is_ok());
         let plan = loaded.prepare_enabled_update(&root, ID).unwrap();
         assert_eq!(plan.expected, Some(original));
         let updated = parse_enabled_state_json(&plan.json).unwrap();
@@ -3144,7 +4242,12 @@ mod tests {
         assert!(plan.save(&root).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), external.as_bytes());
 
-        for invalid in [Vec::new(), b"{\"bad\":42}".to_vec(), vec![0xff], vec![b' '; MANIFEST_MAX as usize + 1]] {
+        for invalid in [
+            Vec::new(),
+            b"{\"bad\":42}".to_vec(),
+            vec![0xff],
+            vec![b' '; MANIFEST_MAX as usize + 1],
+        ] {
             std::fs::write(&path, &invalid).unwrap();
             let loaded = registry();
             assert!(!loaded.enabled(ID) && !loaded.errors.is_empty());
@@ -3166,7 +4269,8 @@ mod tests {
         assert!(!r.enabled("example.url-inspect"));
         assert!(!r
             .query(Surface::Launcher, "https://example.com", false)
-            .iter().any(|m| m.plugin == "example.url-inspect"));
+            .iter()
+            .any(|m| m.plugin == "example.url-inspect"));
         std::fs::write(
             p.join("plugins-enabled.json"),
             r.toggled_json("example.url-inspect").unwrap(),
@@ -3235,13 +4339,24 @@ mod tests {
             "url https://",
             "https://example.invalid\\path",
         ] {
-            assert!(!r.query(Surface::Launcher, input, false).iter().any(|m| m.id == URL_INSPECT), "{input}");
+            assert!(
+                !r.query(Surface::Launcher, input, false)
+                    .iter()
+                    .any(|m| m.id == URL_INSPECT),
+                "{input}"
+            );
         }
-        std::fs::write(p.join("plugins-enabled.json"), r.toggled_json("example.url-inspect").unwrap()).unwrap();
+        std::fs::write(
+            p.join("plugins-enabled.json"),
+            r.toggled_json("example.url-inspect").unwrap(),
+        )
+        .unwrap();
         let disabled = Registry::load(&Settings::default(), &p, &p);
         for surface in [Surface::Launcher, Surface::Selection] {
-            assert!(!disabled.query(surface, "https://example.invalid/a?x=1", false)
-                .iter().any(|m| m.id == URL_INSPECT));
+            assert!(!disabled
+                .query(surface, "https://example.invalid/a?x=1", false)
+                .iter()
+                .any(|m| m.id == URL_INSPECT));
         }
         std::fs::remove_dir_all(p).unwrap();
     }
@@ -3252,14 +4367,17 @@ mod tests {
         let input = HostInput::text("https://example.invalid/a?x=1").unwrap();
         let enabled = r#"{"example.url-inspect":true}"#;
         for surface in [Surface::Launcher, Surface::Selection] {
-            let action = Registry::check_url_sample(root, enabled, manifest, surface, &input).unwrap();
+            let action =
+                Registry::check_url_sample(root, enabled, manifest, surface, &input).unwrap();
             assert_eq!(action.id, URL_INSPECT);
             assert_eq!(action.input, input.as_text().unwrap());
             assert!(Registry::check_url_sample(root, "{}", manifest, surface, &input).is_err());
         }
 
         let renamed = manifest.replace(r#""Kind":"Url""#, r#""Kind":"Keyword","Value":"changed""#);
-        assert!(Registry::check_url_sample(root, enabled, &renamed, Surface::Launcher, &input).is_err());
+        assert!(
+            Registry::check_url_sample(root, enabled, &renamed, Surface::Launcher, &input).is_err()
+        );
     }
 
     #[test]
@@ -3282,21 +4400,33 @@ mod tests {
         assert!(!disabled.enabled("example.url-inspect"));
         assert!(!disabled.external_process_history_eligible("example.url-inspect", "inspect"));
         for surface in [Surface::Launcher, Surface::Selection] {
-            assert!(!disabled.query(surface, "https://example.com/private", false)
-                .iter().any(|m| matches!(m.run, Run::ExternalWindow { .. })));
+            assert!(!disabled
+                .query(surface, "https://example.com/private", false)
+                .iter()
+                .any(|m| matches!(m.run, Run::ExternalWindow { .. })));
         }
         std::fs::write(
             p.join("plugins-enabled.json"),
             r.toggled_json("example.url-inspect").unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         let enabled = Registry::load(&Settings::default(), &p, &p);
         assert!(enabled.external_process_history_eligible("example.url-inspect", "inspect"));
         assert!(!enabled.external_process_history_eligible("example.url-inspect", "window"));
         assert!(!enabled.external_process_history_eligible("example.url-inspect", "missing"));
         for surface in [Surface::Launcher, Surface::Selection] {
             let items = enabled.query(surface, "https://example.com/private", false);
-            let window = items.iter().find(|m| matches!(m.run, Run::ExternalWindow { .. })).unwrap();
-            let Run::ExternalWindow { plugin, root, path, args } = &window.run else {
+            let window = items
+                .iter()
+                .find(|m| matches!(m.run, Run::ExternalWindow { .. }))
+                .unwrap();
+            let Run::ExternalWindow {
+                plugin,
+                root,
+                path,
+                args,
+            } = &window.run
+            else {
                 unreachable!()
             };
             assert_eq!(plugin, "example.url-inspect");
@@ -3314,11 +4444,20 @@ mod tests {
     fn standalone_window_rejects_scripts_and_unsafe_launch_options() {
         let m = manifest(include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
         let mut action = m.actions[0].clone();
-        for path in ["window.ps1", "window.bat", "../window.exe", "//server/share/window.exe", "C:/Tools/window.exe"] {
-            action.run = RunDef::Window { path: path.into(), args: vec![] };
+        for path in [
+            "window.ps1",
+            "window.bat",
+            "../window.exe",
+            "//server/share/window.exe",
+            "C:/Tools/window.exe",
+        ] {
+            action.run = RunDef::Window {
+                path: path.into(),
+                args: vec![],
+            };
             assert!(entry(&action, &m.id, Path::new(".")).is_err(), "{path}");
         }
-        for extra in [r#","Elevate":true"#,r#","Input":true"#] {
+        for extra in [r#","Elevate":true"#, r#","Input":true"#] {
             let raw = format!(r#"{{"Kind":"Window","Path":"window.exe"{extra}}}"#);
             assert!(serde_json::from_str::<RunDef>(&raw).is_err());
         }
@@ -3329,57 +4468,116 @@ mod tests {
         let (root, default) = fixture();
         let rows = default.action_catalog(ANYWHERE);
         let description = rows.iter().find(|s| s.starts_with("润色\n")).unwrap();
-        assert!(description.lines().any(|s| s.starts_with("主页：关键字 rw") && s.contains("输入 >")));
+        assert!(description
+            .lines()
+            .any(|s| s.starts_with("主页：关键字 rw") && s.contains("输入 >")));
         assert!(description.contains("超级面板：选中文字"));
         let mut custom = Registry::default();
-        let mut add = |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
-            custom.entries.push(Entry {
-                id: format!("fixture/{id}"), plugin: "fixture".into(), title: id.into(),
-                surfaces: placements, rules: vec![(rule, scope)], preview: None, run: Run::ObjectDetails,
-            });
-        };
+        let mut add =
+            |id: &str, placements: Vec<Surface>, rule: Rule, scope: Option<Vec<Surface>>| {
+                custom.entries.push(Entry {
+                    id: format!("fixture/{id}"),
+                    plugin: "fixture".into(),
+                    title: id.into(),
+                    surfaces: placements,
+                    rules: vec![(rule, scope)],
+                    preview: None,
+                    run: Run::ObjectDetails,
+                });
+            };
         let home = Surface::Launcher;
         let pick = Surface::Selection;
         add("主页动作", vec![home], Rule::Any, None);
         add("面板动作", vec![home, pick], Rule::Any, Some(vec![pick]));
-        add("双入口动作", vec![home, pick], Rule::Input(InputKind::None), None);
+        add(
+            "双入口动作",
+            vec![home, pick],
+            Rule::Input(InputKind::None),
+            None,
+        );
         add("无入口动作", vec![home], Rule::Any, Some(vec![pick]));
-        add("选图", vec![home, pick], Rule::Input(InputKind::Image), Some(vec![pick]));
-        assert_eq!(custom.action_catalog("fixture"), [
-            "主页动作\n主页：输入文字\n超级面板：不提供",
-            "面板动作\n主页：不提供\n超级面板：选中文字",
-            "双入口动作\n主页：输入 > 浏览\n超级面板：无选区",
-            "无入口动作\n主页：不提供\n超级面板：不提供",
-            "选图\n主页：不提供\n超级面板：图片",
-        ]);
+        add(
+            "选图",
+            vec![home, pick],
+            Rule::Input(InputKind::Image),
+            Some(vec![pick]),
+        );
+        assert_eq!(
+            custom.action_catalog("fixture"),
+            [
+                "主页动作\n主页：输入文字\n超级面板：不提供",
+                "面板动作\n主页：不提供\n超级面板：选中文字",
+                "双入口动作\n主页：输入 > 浏览\n超级面板：无选区",
+                "无入口动作\n主页：不提供\n超级面板：不提供",
+                "选图\n主页：不提供\n超级面板：图片",
+            ]
+        );
         let sample = HostInput::text("fixture text").unwrap();
-        assert_eq!(custom.query_input(home, &sample, false).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["主页动作"]);
-        assert_eq!(custom.query_pick(&sample, &[]).into_iter().map(|hit| hit.title).collect::<Vec<_>>(), ["面板动作"]);
-        assert_eq!(custom.query_input(home, &HostInput::None, true)[0].title, "双入口动作");
-        assert_eq!(custom.query_pick(&HostInput::None, &[])[0].title, "双入口动作");
-        let image = HostInput::image(crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib).unwrap());
+        assert_eq!(
+            custom
+                .query_input(home, &sample, false)
+                .into_iter()
+                .map(|hit| hit.title)
+                .collect::<Vec<_>>(),
+            ["主页动作"]
+        );
+        assert_eq!(
+            custom
+                .query_pick(&sample, &[])
+                .into_iter()
+                .map(|hit| hit.title)
+                .collect::<Vec<_>>(),
+            ["面板动作"]
+        );
+        assert_eq!(
+            custom.query_input(home, &HostInput::None, true)[0].title,
+            "双入口动作"
+        );
+        assert_eq!(
+            custom.query_pick(&HostInput::None, &[])[0].title,
+            "双入口动作"
+        );
+        let image = HostInput::image(
+            crate::host_input::ImageMetadata::new(32, 16, crate::host_input::ImageFormat::Dib)
+                .unwrap(),
+        );
         assert!(custom.query_input(home, &image, false).is_empty());
         assert_eq!(custom.query_pick(&image, &[])[0].title, "选图");
 
         let sample_id = "example.url-inspect";
         let url = HostInput::text("https://example.invalid/a").unwrap();
         assert!(!default.enabled(sample_id) && default.action_catalog(sample_id).is_empty());
-        assert!(!default.query_pick(&url, &[]).iter().any(|hit| hit.plugin == sample_id));
-        std::fs::write(root.join("plugins-enabled.json"), r#"{"example.url-inspect":true}"#).unwrap();
+        assert!(!default
+            .query_pick(&url, &[])
+            .iter()
+            .any(|hit| hit.plugin == sample_id));
+        std::fs::write(
+            root.join("plugins-enabled.json"),
+            r#"{"example.url-inspect":true}"#,
+        )
+        .unwrap();
         let enabled = Registry::load(&Settings::default(), &root, &root);
         assert!(enabled.action_catalog(sample_id)[0].contains("关键字 url 加网址"));
         let keyword_only = HostInput::text("url").unwrap();
-        assert!(!enabled.query_input(home, &keyword_only, false).iter().any(|hit| hit.plugin == sample_id));
-        assert!([home, pick].into_iter().all(|surface|
-            enabled.query_input(surface, &url, false).iter().any(|hit| hit.plugin == sample_id)
-        ));
+        assert!(!enabled
+            .query_input(home, &keyword_only, false)
+            .iter()
+            .any(|hit| hit.plugin == sample_id));
+        assert!([home, pick].into_iter().all(|surface| enabled
+            .query_input(surface, &url, false)
+            .iter()
+            .any(|hit| hit.plugin == sample_id)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn host_translation_uses_its_enabled_provider_without_anywhere() {
         let (profile, _) = fixture();
-        std::fs::write(profile.join("plugins-enabled.json"), r#"{"qingdock.anywhere":false}"#).unwrap();
+        std::fs::write(
+            profile.join("plugins-enabled.json"),
+            r#"{"qingdock.anywhere":false}"#,
+        )
+        .unwrap();
         let mut settings = Settings::parse(r#"{
             "TranslationProvider":"same",
             "HostTranslationProvider":"same",
@@ -3390,14 +4588,19 @@ mod tests {
             let registry = Registry::load(settings, &profile, &profile);
             let raw = ">fy synthetic text";
             let input = HostInput::text(launcher_text_query(raw).0).unwrap();
-            let find = |hits: Vec<Match>| hits.into_iter()
-                .find(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation)).unwrap();
+            let find = |hits: Vec<Match>| {
+                hits.into_iter()
+                    .find(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation))
+                    .unwrap()
+            };
             let home = find(registry.query_launcher_input(&input, true, raw));
             let pick = find(registry.query_pick(&HostInput::text("synthetic text").unwrap(), &[]));
             ([home, pick], registry.translation_binding().cloned())
         };
         let (fresh, starter) = actions(&Settings::default());
-        assert!(fresh.iter().all(|hit| hit.plugin.is_empty() && hit.run == Run::ConfigureTranslation));
+        assert!(fresh
+            .iter()
+            .all(|hit| hit.plugin.is_empty() && hit.run == Run::ConfigureTranslation));
         assert!(starter.is_none());
         let (hits, binding) = actions(&settings);
         for hit in hits {
@@ -3436,10 +4639,16 @@ mod tests {
         let routes = |registry: &Registry, raw: &str, surface: Surface| {
             let (query, command_only) = launcher_text_query(raw);
             let results = match surface {
-                Surface::Launcher => registry.query_launcher_input(&HostInput::text(query).unwrap(), command_only, raw),
+                Surface::Launcher => registry.query_launcher_input(
+                    &HostInput::text(query).unwrap(),
+                    command_only,
+                    raw,
+                ),
                 Surface::Selection => registry.query_pick(&HostInput::text(raw).unwrap(), &[]),
             };
-            results.into_iter().filter(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation))
+            results
+                .into_iter()
+                .filter(|hit| matches!(hit.run, Run::Translation | Run::ConfigureTranslation))
                 .collect::<Vec<_>>()
         };
         let fresh = Settings::default();
@@ -3465,7 +4674,13 @@ mod tests {
         }
         let mut retargeted = configured.clone();
         retargeted.providers[0].model.push_str("-different");
-        assert_ne!(TranslationBinding::from_settings(&retargeted).as_ref().unwrap().provider, original.provider);
+        assert_ne!(
+            TranslationBinding::from_settings(&retargeted)
+                .as_ref()
+                .unwrap()
+                .provider,
+            original.provider
+        );
 
         let mut unbound = configured.clone();
         unbound.translation_provider.clear();
@@ -3477,7 +4692,15 @@ mod tests {
         invalid_model.providers[0].model = "  ".into();
         let mut ambiguous = configured;
         ambiguous.providers.push(ambiguous.providers[0].clone());
-        for settings in [fresh, omitted, unbound, absent, invalid_url, invalid_model, ambiguous] {
+        for settings in [
+            fresh,
+            omitted,
+            unbound,
+            absent,
+            invalid_url,
+            invalid_model,
+            ambiguous,
+        ] {
             let registry = Registry::load(&settings, &root, &root);
             assert!(registry.translation_binding().is_none()); // Never fall back to another configured provider.
             for (surface, id, raw) in [
@@ -3492,9 +4715,14 @@ mod tests {
                 assert!(found[0].input.is_empty() && found[0].preview.is_none());
             }
             assert!(routes(&registry, "fy A", Surface::Launcher).is_empty());
-            for input in [HostInput::None, HostInput::files(vec![root.join("unused.txt")]).unwrap()] {
-                assert!(registry.query_pick(&input, &[]).iter().all(|hit|
-                    !matches!(hit.run, Run::Translation | Run::ConfigureTranslation)));
+            for input in [
+                HostInput::None,
+                HostInput::files(vec![root.join("unused.txt")]).unwrap(),
+            ] {
+                assert!(registry
+                    .query_pick(&input, &[])
+                    .iter()
+                    .all(|hit| !matches!(hit.run, Run::Translation | Run::ConfigureTranslation)));
             }
         }
         let _ = std::fs::remove_dir_all(root);
@@ -3507,27 +4735,58 @@ mod tests {
         let registry = Registry::load(&settings, &root, &root);
         let home = |registry: &Registry, raw: &str| {
             let (query, only) = launcher_text_query(raw);
-            let input = if query.is_empty() { HostInput::None } else { HostInput::text(query).unwrap() };
+            let input = if query.is_empty() {
+                HostInput::None
+            } else {
+                HostInput::text(query).unwrap()
+            };
             registry.query_launcher_input(&input, only, raw)
         };
         for raw in ["clip", "剪贴板", "用剪贴板背景提问"] {
-            assert!(home(&registry, raw).iter().any(|m| m.id == HOME_CLIPBOARD_QUESTION && m.input.is_empty()
-                && m.preview.is_none() && matches!(m.run, Run::AskAboutClipboard)));
+            assert!(home(&registry, raw)
+                .iter()
+                .any(|m| m.id == HOME_CLIPBOARD_QUESTION
+                    && m.input.is_empty()
+                    && m.preview.is_none()
+                    && matches!(m.run, Run::AskAboutClipboard)));
         }
         for raw in ["", "cli", "clipboard text", "剪贴板 文字"] {
-            assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_CLIPBOARD_QUESTION), "{raw:?}");
+            assert!(
+                !home(&registry, raw)
+                    .iter()
+                    .any(|m| m.id == HOME_CLIPBOARD_QUESTION),
+                "{raw:?}"
+            );
         }
-        for raw in [">fy", ">fy \t", "fy text", "tr text", "hello >fy text", ">fyy text",
-            ">  fy text", ">>fy text", "＞fy text", ">fy\ntext", ">fy x\r\ny"]
-        {
-            assert!(!home(&registry, raw).iter().any(|m| m.id == HOME_TRANSLATION), "{raw:?}");
+        for raw in [
+            ">fy",
+            ">fy \t",
+            "fy text",
+            "tr text",
+            "hello >fy text",
+            ">fyy text",
+            ">  fy text",
+            ">>fy text",
+            "＞fy text",
+            ">fy\ntext",
+            ">fy x\r\ny",
+        ] {
+            assert!(
+                !home(&registry, raw)
+                    .iter()
+                    .any(|m| m.id == HOME_TRANSLATION),
+                "{raw:?}"
+            );
         }
         let fitting = format!(">fy a{}", " ".repeat(crate::host_input::MAX_TEXT_BYTES - 1));
-        assert!(home(&registry, &fitting).iter().any(|m| m.id == HOME_TRANSLATION
-            && m.input.len() == crate::host_input::MAX_TEXT_BYTES));
+        assert!(home(&registry, &fitting).iter().any(
+            |m| m.id == HOME_TRANSLATION && m.input.len() == crate::host_input::MAX_TEXT_BYTES
+        ));
         let too_long = fitting + " ";
         assert_eq!(launcher_text_query(&too_long).0, "fy a");
-        assert!(!home(&registry, &too_long).iter().any(|m| m.id == HOME_TRANSLATION));
+        assert!(!home(&registry, &too_long)
+            .iter()
+            .any(|m| m.id == HOME_TRANSLATION));
         assert!(home_translation_body(">fy synthetic\0words").is_none());
 
         let raw = ">FY　\tMiX  内容 🦊  ";
@@ -3537,21 +4796,38 @@ mod tests {
         assert_eq!(hit.surface, Surface::Launcher);
         assert_eq!(hit.run, Run::Translation);
         assert!(hit.preview.is_none());
-        assert!(!registry.query_pick(&HostInput::text(raw).unwrap(), &[]).iter()
+        assert!(!registry
+            .query_pick(&HostInput::text(raw).unwrap(), &[])
+            .iter()
             .any(|m| m.id == HOME_TRANSLATION));
-        let image = HostInput::image(crate::host_input::ImageMetadata::new(
-            2, 1, crate::host_input::ImageFormat::Dib,
-        ).unwrap());
-        assert!(!registry.query_launcher_input(&image, true, raw).iter().any(|m| m.id == HOME_TRANSLATION));
+        let image = HostInput::image(
+            crate::host_input::ImageMetadata::new(2, 1, crate::host_input::ImageFormat::Dib)
+                .unwrap(),
+        );
+        assert!(!registry
+            .query_launcher_input(&image, true, raw)
+            .iter()
+            .any(|m| m.id == HOME_TRANSLATION));
 
-        settings.shortcuts.push(serde_json::from_str(r#"{"Name":"用户 fy","Keyword":"fY","Path":"fixture.exe"}"#).unwrap());
+        settings.shortcuts.push(
+            serde_json::from_str(r#"{"Name":"用户 fy","Keyword":"fY","Path":"fixture.exe"}"#)
+                .unwrap(),
+        );
         let custom = Registry::load(&settings, &root, &root);
         let hits = home(&custom, raw);
-        assert!(hits.iter().any(|m| matches!(&m.run, Run::Shortcut(s) if s.name == "用户 fy")));
+        assert!(hits
+            .iter()
+            .any(|m| matches!(&m.run, Run::Shortcut(s) if s.name == "用户 fy")));
         assert!(hits.iter().all(|m| m.id != HOME_TRANSLATION));
-        std::fs::write(root.join(VISIBILITY_FILE), r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#).unwrap();
+        std::fs::write(
+            root.join(VISIBILITY_FILE),
+            r#"{"qingdock.shortcuts":{"HideLauncher":true}}"#,
+        )
+        .unwrap();
         let hidden_shortcut = Registry::load(&settings, &root, &root);
-        assert!(home(&hidden_shortcut, raw).iter().any(|m| m.id == HOME_TRANSLATION));
+        assert!(home(&hidden_shortcut, raw)
+            .iter()
+            .any(|m| m.id == HOME_TRANSLATION));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3561,20 +4837,44 @@ mod tests {
         let image = HostInput::image(ImageMetadata::new(320, 180, ImageFormat::Dib).unwrap());
         let files = if cfg!(windows) {
             [r"C:\work\notes.txt", r"D:\图像\猫.png"]
-        } else { ["/work/notes.txt", "/图像/猫.png"] };
+        } else {
+            ["/work/notes.txt", "/图像/猫.png"]
+        };
         let paths = HostInput::files(files.into_iter().map(PathBuf::from).collect()).unwrap();
-        assert_eq!(ObjectCopy::FilePaths.text(&paths, &[]).unwrap(), files.join("\r\n"));
-        assert_eq!(ObjectCopy::FileNames.text(&paths, &[]).unwrap(), "notes.txt\r\n猫.png");
-        assert_eq!(ObjectCopy::ImageSize.text(&image, &[]).unwrap(), "320 × 180");
+        assert_eq!(
+            ObjectCopy::FilePaths.text(&paths, &[]).unwrap(),
+            files.join("\r\n")
+        );
+        assert_eq!(
+            ObjectCopy::FileNames.text(&paths, &[]).unwrap(),
+            "notes.txt\r\n猫.png"
+        );
+        assert_eq!(
+            ObjectCopy::ImageSize.text(&image, &[]).unwrap(),
+            "320 × 180"
+        );
         assert!(ObjectCopy::ImageSize.text(&paths, &[]).is_err());
         assert!(ObjectCopy::FilePaths.text(&image, &[]).is_err());
         let root = std::env::temp_dir().join("QingDock-object-catalog-fixture");
         let r = Registry::load(&Settings::default(), &root, &root);
         for surface in [Surface::Launcher, Surface::Selection] {
-            assert_eq!(r.query_input(surface, &image, false).iter()
-                .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::ImageSize))).count(), 1);
-            assert_eq!(r.query_input(surface, &paths, false).iter()
-                .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames))).count(), 2);
+            assert_eq!(
+                r.query_input(surface, &image, false)
+                    .iter()
+                    .filter(|m| matches!(m.run, Run::CopyObject(ObjectCopy::ImageSize)))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                r.query_input(surface, &paths, false)
+                    .iter()
+                    .filter(|m| matches!(
+                        m.run,
+                        Run::CopyObject(ObjectCopy::FilePaths | ObjectCopy::FileNames)
+                    ))
+                    .count(),
+                2
+            );
             assert!(!r.query(surface, "text", false).iter().any(|m| {
                 matches!(m.run, Run::CopyObject(kind) if kind != ObjectCopy::SelectedText)
             }));
@@ -3591,28 +4891,51 @@ mod tests {
         let mut registry = Registry::load(&Settings::default(), &root, &root);
         // A normal plugin action should retain its existing default order.
         registry.entries.push(Entry {
-            id: "fixture/ordinary".into(), plugin: String::new(), title: "测试动作".into(),
-            surfaces: vec![Surface::Selection], rules: vec![(Rule::Any, None)],
-            preview: None, run: Run::ObjectDetails,
+            id: "fixture/ordinary".into(),
+            plugin: String::new(),
+            title: "测试动作".into(),
+            surfaces: vec![Surface::Selection],
+            rules: vec![(Rule::Any, None)],
+            preview: None,
+            run: Run::ObjectDetails,
         });
         let hits = registry.query_pick(&input, &[]);
-        let copies: Vec<_> = hits.iter().filter(|hit| hit.id == COPY_SELECTION_TEXT).collect();
+        let copies: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.id == COPY_SELECTION_TEXT)
+            .collect();
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].title, "复制所选文本");
         assert!(copies[0].input.is_empty() && copies[0].preview.is_none());
         assert_eq!(copies[0].run, Run::CopyObject(ObjectCopy::SelectedText));
-        assert!(hits.iter().find(|hit| hit.id == "fixture/ordinary").unwrap().score > copies[0].score);
-        assert_eq!(ObjectCopy::SelectedText.text(&input, &[]).as_deref(), Ok(original));
-        assert!(!registry.query_input(Surface::Launcher, &input, false).iter()
+        assert!(
+            hits.iter()
+                .find(|hit| hit.id == "fixture/ordinary")
+                .unwrap()
+                .score
+                > copies[0].score
+        );
+        assert_eq!(
+            ObjectCopy::SelectedText.text(&input, &[]).as_deref(),
+            Ok(original)
+        );
+        assert!(!registry
+            .query_input(Surface::Launcher, &input, false)
+            .iter()
             .any(|hit| hit.id == COPY_SELECTION_TEXT));
         assert!(HostInput::text("no\0").is_err());
         for other in [
-            HostInput::None, HostInput::text("").unwrap(), HostInput::text(" \r\n\t　").unwrap(),
+            HostInput::None,
+            HostInput::text("").unwrap(),
+            HostInput::text(" \r\n\t　").unwrap(),
             HostInput::image(ImageMetadata::new(2, 1, ImageFormat::Dib).unwrap()),
             HostInput::files(vec![root.join("fixture.txt")]).unwrap(),
         ] {
             assert!(ObjectCopy::SelectedText.text(&other, &[]).is_err());
-            assert!(!registry.query_pick(&other, &[]).iter().any(|hit| hit.id == COPY_SELECTION_TEXT));
+            assert!(!registry
+                .query_pick(&other, &[])
+                .iter()
+                .any(|hit| hit.id == COPY_SELECTION_TEXT));
         }
     }
     #[test]
@@ -3631,12 +4954,20 @@ mod tests {
         });
         for (names, kinds, expected) in [
             (&["photo.PNG"][..], &[File][..], Some("photo")),
-            (&["photo.PNG", "第二张.PNG"][..], &[File, File][..], Some("photo\r\n第二张")),
+            (
+                &["photo.PNG", "第二张.PNG"][..],
+                &[File, File][..],
+                Some("photo\r\n第二张"),
+            ),
             (&["archive.tar.gz"][..], &[File][..], Some("archive.tar")),
             (&["album.png"][..], &[Folder][..], None),
             (&["archive.zip"][..], &[Unknown][..], None),
             (&["photo.PNG", "album.png"][..], &[File, Folder][..], None),
-            (&["photo.PNG", "archive.zip"][..], &[File, Unknown][..], None),
+            (
+                &["photo.PNG", "archive.zip"][..],
+                &[File, Unknown][..],
+                None,
+            ),
             (&["photo.PNG", "readme"][..], &[File, File][..], None),
             (&["name."][..], &[File][..], None),
             (&[".gitignore"][..], &[File][..], None),
@@ -3645,14 +4976,28 @@ mod tests {
             let paths = names.iter().map(|name| root.join(name)).collect::<Vec<_>>();
             let input = HostInput::files(paths.clone()).unwrap();
             let hits = registry.query_pick(&input, kinds);
-            assert_eq!(hits.iter().filter(|m| m.id == COPY_FILE_STEMS).count(), usize::from(expected.is_some()));
-            assert_eq!(ObjectCopy::FileStems.text(&input, kinds).ok().as_deref(), expected);
+            assert_eq!(
+                hits.iter().filter(|m| m.id == COPY_FILE_STEMS).count(),
+                usize::from(expected.is_some())
+            );
+            assert_eq!(
+                ObjectCopy::FileStems.text(&input, kinds).ok().as_deref(),
+                expected
+            );
             assert!(hits.iter().any(|m| m.id == "fixture/whole-batch"));
-            assert!(hits.iter().any(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths))));
+            assert!(hits
+                .iter()
+                .any(|m| matches!(m.run, Run::CopyObject(ObjectCopy::FilePaths))));
             assert_eq!(input.as_files(), Some(paths.as_slice()));
-            assert!(registry.query_input(Surface::Launcher, &input, false).iter().all(|m| m.id != COPY_FILE_STEMS));
+            assert!(registry
+                .query_input(Surface::Launcher, &input, false)
+                .iter()
+                .all(|m| m.id != COPY_FILE_STEMS));
         }
-        assert!(registry.query_pick(&HostInput::None, &[]).iter().all(|m| m.id != COPY_FILE_STEMS));
+        assert!(registry
+            .query_pick(&HostInput::None, &[])
+            .iter()
+            .all(|m| m.id != COPY_FILE_STEMS));
     }
 
     #[test]
@@ -3675,7 +5020,10 @@ mod tests {
         let mut narrow = generic.clone();
         narrow.rules[0].0 = Rule::Files(FileRule::extensions(&["png"]));
         registry.entries = vec![narrow];
-        let mut generic_registry = Registry { entries: vec![generic], ..Registry::default() };
+        let mut generic_registry = Registry {
+            entries: vec![generic],
+            ..Registry::default()
+        };
 
         for (names, kinds, expected) in [
             (&["photo.PNG"][..], &[File][..], true),
@@ -3691,13 +5039,18 @@ mod tests {
         ] {
             let paths = names.iter().map(|name| dir.join(name)).collect::<Vec<_>>();
             let input = HostInput::files(paths.clone()).unwrap();
-            assert_eq!(registry.query_pick(&input, kinds).len(), usize::from(expected));
+            assert_eq!(
+                registry.query_pick(&input, kinds).len(),
+                usize::from(expected)
+            );
             assert_eq!(generic_registry.query_pick(&input, kinds).len(), 1);
             assert_eq!(input.as_files(), Some(paths.as_slice()));
         }
         let input = HostInput::files(vec![dir.join("photo.PNG")]).unwrap();
         assert!(registry.query_pick(&HostInput::None, &[]).is_empty());
-        assert!(registry.query_input(Surface::Selection, &input, false).is_empty());
+        assert!(registry
+            .query_input(Surface::Selection, &input, false)
+            .is_empty());
         let original = registry.query_pick(&input, &[File]).pop().unwrap();
         let generic = generic_registry.query_pick(&input, &[File]).pop().unwrap();
 
@@ -3707,18 +5060,29 @@ mod tests {
         let widened = registry.query_pick(&input, &[File]).pop().unwrap();
         assert_eq!(original.score, widened.score);
         assert_ne!(original, widened);
-        assert!(!generic_registry.query_pick(&input, &[File]).contains(&original));
+        assert!(!generic_registry
+            .query_pick(&input, &[File])
+            .contains(&original));
         assert!(Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
-        let home = generic_registry.query_input(Surface::Launcher, &input, false).pop().unwrap();
+        let home = generic_registry
+            .query_input(Surface::Launcher, &input, false)
+            .pop()
+            .unwrap();
         assert!(Registry::external_match_is_current(&home, &input, &[], &root).unwrap());
         // The actual on-disk V1 manifest matches at the same score, but cannot
         // authorize a candidate that was selected under the test-only rule.
         assert!(!Registry::external_match_is_current(&original, &input, &[File], &root).unwrap());
         assert!(!Registry::external_match_is_current(&widened, &input, &[File], &root).unwrap());
         generic_registry.entries[0].rules[0].0 = Rule::Files(FileRule::extensions(&["png"]));
-        assert!(!generic_registry.query_pick(&input, &[File]).contains(&generic));
+        assert!(!generic_registry
+            .query_pick(&input, &[File])
+            .contains(&generic));
 
-        std::fs::write(&path, manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#)).unwrap();
+        std::fs::write(
+            &path,
+            manifest.replace(r#""Kind":"Files""#, r#""Kind":"Image""#),
+        )
+        .unwrap();
         assert!(!Registry::external_match_is_current(&generic, &input, &[File], &root).unwrap());
         std::fs::write(&path, manifest).unwrap();
         std::fs::write(&state, "{}").unwrap();
@@ -3730,14 +5094,19 @@ mod tests {
     #[test]
     fn typed_preview_filters_objects_without_running_plugins() {
         use crate::host_input::{ImageFormat, ImageMetadata};
-        let parsed = super::manifest(r#"{
+        let parsed = super::manifest(
+            r#"{
             "ApiVersion":1,"Id":"example.image","Name":"示例","Version":"1.0.0",
             "Actions":[{"Id":"inspect","Title":"图片检查","Surfaces":["Launcher","Selection"],
               "Match":[{"Kind":"Image"}],"Preview":{"Heading":"图片","Lines":["离线展示尺寸"]},
               "Run":{"Kind":"Process","Path":"fixture.exe"}}]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let mut registry = Registry::default();
-        registry.entries.push(entry(&parsed.actions[0], &parsed.id, Path::new(".")).unwrap());
+        registry
+            .entries
+            .push(entry(&parsed.actions[0], &parsed.id, Path::new(".")).unwrap());
         let image = HostInput::image(ImageMetadata::new(16, 30, ImageFormat::Png).unwrap());
         for surface in [Surface::Launcher, Surface::Selection] {
             let found = registry.query_input(surface, &image, false);
@@ -3752,24 +5121,40 @@ mod tests {
             r#"{"Heading":"Words","Lines":[],"QueryRows":[{"Key":"testing","Line":"testing: 检测"},{"Key":"score","Line":"score: 得分"}]}"#
         ).unwrap();
         assert!(preview.validate().is_ok());
-        assert_eq!(preview.resolve("TEST").unwrap().lines, vec!["testing: 检测"]);
+        assert_eq!(
+            preview.resolve("TEST").unwrap().lines,
+            vec!["testing: 检测"]
+        );
         assert!(preview.resolve("none").is_none());
     }
     #[test]
     fn empty_panel_shows_core_and_opted_in_plugin_actions_without_text() {
         let (root, mut r) = fixture();
-        let parsed = manifest(r#"{
+        let parsed = manifest(
+            r#"{
             "ApiVersion":1,"Id":"example.no-input","Name":"No input","Version":"1",
             "Actions":[{
                 "Id":"open","Title":"Open","Surfaces":["Selection"],
                 "Match":[{"Kind":"NoInput"}],
                 "Run":{"Kind":"Window","Path":"bin/example.exe"}
             }]
-        }"#).unwrap();
-        r.entries.push(entry(&parsed.actions[0], &parsed.id, &root).unwrap());
+        }"#,
+        )
+        .unwrap();
+        r.entries
+            .push(entry(&parsed.actions[0], &parsed.id, &root).unwrap());
         let empty = r.query_input(Surface::Selection, &HostInput::None, false);
-        for id in ["core/sys", "core/panel/process-output", "core/panel/conversation", "core/panel/settings", "example.no-input/open"] {
-            assert!(empty.iter().any(|m| m.id == id && m.input.is_empty()), "{id}");
+        for id in [
+            "core/sys",
+            "core/panel/process-output",
+            "core/panel/conversation",
+            "core/panel/settings",
+            "example.no-input/open",
+        ] {
+            assert!(
+                empty.iter().any(|m| m.id == id && m.input.is_empty()),
+                "{id}"
+            );
         }
         assert!(!empty.iter().any(|m| matches!(m.run, Run::Translation)));
         let selected = r.query(Surface::Selection, "some text", false);
@@ -3784,10 +5169,16 @@ mod tests {
         use crate::launcher_history::{registered_key, AppHistory};
         let package = manifest(include_str!("../assets/sample/url-inspect/plugin.json")).unwrap();
         let entry = entry(&package.actions[0], &package.id, Path::new("fixture")).unwrap();
-        let mut registry = Registry { entries: vec![entry], ..Default::default() };
+        let mut registry = Registry {
+            entries: vec![entry],
+            ..Default::default()
+        };
         let url = "https://example.invalid/a?private=fixture";
         let launcher = registry.query(Surface::Launcher, url, false).pop().unwrap();
-        let panel = registry.query(Surface::Selection, url, false).pop().unwrap();
+        let panel = registry
+            .query(Surface::Selection, url, false)
+            .pop()
+            .unwrap();
         let key = registered_key(&panel).unwrap();
         assert_eq!(Some(key), registered_key(&launcher));
         assert!(registry.supports_launcher_text(&panel));
@@ -3809,15 +5200,19 @@ mod tests {
         let mut settings = Settings::default();
         let command: crate::core::Shortcut = serde_json::from_str(
             r#"{"Name":"自定义资源查看","Keyword":"SYS","Path":"fixture.EXE","Confirm":true}"#,
-        ).unwrap();
+        )
+        .unwrap();
         settings.shortcuts.push(command.clone());
         let mut registry = Registry::load(&settings, &root, &root);
         let id = format!("{SHORTCUTS}/sys");
         let has_core = |matches: &[Match]| matches.iter().any(|m| m.id == SYSTEM_RESOURCE);
         let mut pins = Pins::default();
         pins.toggle(Surface::Launcher, SYSTEM_RESOURCE);
-        let core = registry.query(Surface::Launcher, "系统资源速览", false).into_iter()
-            .find(|m| m.id == SYSTEM_RESOURCE).unwrap();
+        let core = registry
+            .query(Surface::Launcher, "系统资源速览", false)
+            .into_iter()
+            .find(|m| m.id == SYSTEM_RESOURCE)
+            .unwrap();
         assert!(pins.adjust(&core) > core.score);
         for (query, tail) in [("sys", ""), (" SYS   sample args ", "sample args")] {
             let mut matches = registry.query(Surface::Launcher, query, false);
@@ -3828,22 +5223,43 @@ mod tests {
             assert!(matches!(&matches[0].run, Run::Shortcut(s) if s.confirm));
         }
         assert!(has_core(&registry.query(Surface::Launcher, "sy", false)));
-        assert!(has_core(&registry.query(Surface::Launcher, "系统资源速览", false)));
+        assert!(has_core(&registry.query(
+            Surface::Launcher,
+            "系统资源速览",
+            false
+        )));
         assert!(has_core(&registry.query(Surface::Selection, "", false)));
-        assert!(!has_core(&registry.query(Surface::Selection, "sys 文本", false)));
-        assert!(registry.query(Surface::Selection, "sys 文本", false).iter().any(|m| m.id == id));
-        assert!(!registry.query(Surface::Selection, "", false).iter().any(|m| m.id == id));
+        assert!(!has_core(&registry.query(
+            Surface::Selection,
+            "sys 文本",
+            false
+        )));
+        assert!(registry
+            .query(Surface::Selection, "sys 文本", false)
+            .iter()
+            .any(|m| m.id == id));
+        assert!(!registry
+            .query(Surface::Selection, "", false)
+            .iter()
+            .any(|m| m.id == id));
 
-        let external = manifest(r#"{
+        let external = manifest(
+            r#"{
             "ApiVersion":1,"Id":"core","Name":"Collision fixture","Version":"1",
             "Actions":[{"Id":"sys","Title":"External sys","Surfaces":["Launcher"],
                 "Match":[{"Kind":"Keyword","Value":"sys"}],
                 "Run":{"Kind":"Process","Path":"fixture.exe"}}]
-        }"#).unwrap();
-        registry.entries.push(entry(&external.actions[0], &external.id, &root).unwrap());
+        }"#,
+        )
+        .unwrap();
+        registry
+            .entries
+            .push(entry(&external.actions[0], &external.id, &root).unwrap());
         let matches = registry.query(Surface::Launcher, "sys", false);
         assert!(!matches.iter().any(|m| matches!(m.run, Run::System)));
-        assert!(matches.iter().any(|m| m.id == SYSTEM_RESOURCE && m.plugin == external.id));
+        assert!(matches
+            .iter()
+            .any(|m| m.id == SYSTEM_RESOURCE && m.plugin == external.id));
 
         let state = root.join("plugins-enabled.json");
         std::fs::write(&state, registry.toggled_json(SHORTCUTS).unwrap()).unwrap();
@@ -3854,9 +5270,18 @@ mod tests {
         std::fs::remove_file(state).unwrap();
 
         for invalid in [
-            crate::core::Shortcut { path: "fixture.txt".into(), ..command.clone() },
-            crate::core::Shortcut { name: " ".into(), ..command.clone() },
-            crate::core::Shortcut { keyword: "sys key".into(), ..command.clone() },
+            crate::core::Shortcut {
+                path: "fixture.txt".into(),
+                ..command.clone()
+            },
+            crate::core::Shortcut {
+                name: " ".into(),
+                ..command.clone()
+            },
+            crate::core::Shortcut {
+                keyword: "sys key".into(),
+                ..command.clone()
+            },
         ] {
             *settings.shortcuts.last_mut().unwrap() = invalid;
             let registry = Registry::load(&settings, &root, &root);
@@ -3871,7 +5296,9 @@ mod tests {
         let matches = registry.query(Surface::Launcher, "sys", false);
         assert!(has_core(&matches));
         assert!(matches.iter().any(|m| m.id == format!("{SHORTCUTS}/other")));
-        assert!(registry.query(Surface::Launcher, "other", false).iter()
+        assert!(registry
+            .query(Surface::Launcher, "other", false)
+            .iter()
             .any(|m| m.id == format!("{SHORTCUTS}/other")));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3974,10 +5401,17 @@ mod tests {
     fn favorites_are_per_surface_and_never_show_an_unmatched_action() {
         let (root, r) = fixture();
         let mut pins = Pins::default();
-        std::fs::write(root.join("plugins-enabled.json"), r.toggled_json("example.url-inspect").unwrap()).unwrap();
+        std::fs::write(
+            root.join("plugins-enabled.json"),
+            r.toggled_json("example.url-inspect").unwrap(),
+        )
+        .unwrap();
         let r = Registry::load(&Settings::default(), &root, &root);
-        let first = r.query(Surface::Launcher, "https://example.com", false)
-            .into_iter().find(|m| m.plugin == "example.url-inspect").unwrap();
+        let first = r
+            .query(Surface::Launcher, "https://example.com", false)
+            .into_iter()
+            .find(|m| m.plugin == "example.url-inspect")
+            .unwrap();
         assert!(pins.toggle(first.surface, &first.id));
         assert!(!pins.pinned(Surface::Selection, &first.id));
         assert_eq!(pins.adjust(&first), first.score + 12);
@@ -4033,19 +5467,34 @@ mod tests {
         let input = HostInput::text(indented).unwrap();
         let hits = registry.query_pick(&input, &[]);
         assert_eq!(
-            hits.iter().find(|m| matches!(m.run, Run::Translation)).unwrap().input,
+            hits.iter()
+                .find(|m| matches!(m.run, Run::Translation))
+                .unwrap()
+                .input,
             indented
         );
         assert_eq!(
-            hits.iter().find(|m| matches!(m.run, Run::Preset(_))).unwrap().input,
+            hits.iter()
+                .find(|m| matches!(m.run, Run::Preset(_)))
+                .unwrap()
+                .input,
             indented
         );
         assert_eq!(
-            hits.iter().find(|m| matches!(m.run, Run::Shortcut(_))).unwrap().input,
+            hits.iter()
+                .find(|m| matches!(m.run, Run::Shortcut(_)))
+                .unwrap()
+                .input,
             indented
         );
-        let ext_any = hits.iter().find(|m| m.id == "fixture.code-any/any").unwrap();
-        let ext_regex = hits.iter().find(|m| m.id == "fixture.code-any/regex").unwrap();
+        let ext_any = hits
+            .iter()
+            .find(|m| m.id == "fixture.code-any/any")
+            .unwrap();
+        let ext_regex = hits
+            .iter()
+            .find(|m| m.id == "fixture.code-any/regex")
+            .unwrap();
         assert_eq!(ext_any.input, indented);
         assert_eq!(ext_regex.input, indented);
         assert!(Registry::external_match_is_current(ext_any, &input, &[], &root).unwrap());
@@ -4068,7 +5517,8 @@ mod tests {
 
         // Shortcut preview reflects the same Selection whitespace preservation.
         let shortcut = Settings::default().shortcuts.into_iter().next().unwrap();
-        let [home_preview, panel_preview] = Registry::preview_shortcut(&shortcut, indented).unwrap();
+        let [home_preview, panel_preview] =
+            Registry::preview_shortcut(&shortcut, indented).unwrap();
         assert_eq!(home_preview, None);
         assert_eq!(panel_preview.as_deref(), Some(indented));
 
@@ -4084,10 +5534,13 @@ mod text_preset_dispatch_tests {
         let mut settings = Settings::default();
         let provider = settings.providers[0].clone();
         let declaration = core::VisionConnection::for_provider(&provider).unwrap();
-        settings.stage_vision_connection(&provider, &provider, Some(declaration)).unwrap();
+        settings
+            .stage_vision_connection(&provider, &provider, Some(declaration))
+            .unwrap();
         let mut policy: core::TextDispatch = serde_json::from_str(
             r#"{"Mode":"Compose","Home":true,"SuperPanel":false,"QuestionImage":true}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let mut first = settings.presets[0].clone();
         first.name = "同名预设".into();
         first.keyword = "vision-extra".into();
@@ -4115,7 +5568,9 @@ mod text_preset_dispatch_tests {
         p.keyword = "unsaved".into();
         p.text_dispatch.as_mut().unwrap().super_panel = true;
         // Home consumes the locator and its separating whitespace. Pick consumes the entire selection.
-        let trial = |p: &Preset, sample| Registry::preview_text_preset(&settings, p, sample).map(|(_, rows)| rows);
+        let trial = |p: &Preset, sample| {
+            Registry::preview_text_preset(&settings, p, sample).map(|(_, rows)| rows)
+        };
         assert_eq!(trial(&p, "  正🦊  ").unwrap(), [Some(4), Some(6)]);
         assert_eq!(trial(&p, "甲\r\n乙").unwrap(), [None, Some(4)]);
         p.text_dispatch.as_mut().unwrap().super_panel = false;
@@ -4127,7 +5582,11 @@ mod text_preset_dispatch_tests {
         assert!(trial(&p, "甲").unwrap_err().contains("未选择"));
         let mut ambiguous = settings.clone();
         ambiguous.providers.push(settings.providers[0].clone());
-        assert!(Registry::preview_text_preset(&ambiguous, &settings.presets[0], "甲").unwrap_err().contains("同名"));
+        assert!(
+            Registry::preview_text_preset(&ambiguous, &settings.presets[0], "甲")
+                .unwrap_err()
+                .contains("同名")
+        );
         assert_ne!(p, settings.presets[0]);
     }
 
@@ -4137,13 +5596,33 @@ mod text_preset_dispatch_tests {
         let sample = std::env::temp_dir().join("QingDock-CI-Empty");
         let registry = Registry::load(&settings, &sample, &sample);
         let identity = |s: &str, _: usize| s.to_string();
-        let question = registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
-        let pasted = registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly, " ViSioN ", identity);
-        assert_eq!(question.iter().map(|(_, hit)| hit.id.as_str()).collect::<Vec<_>>(),
-            ["qingdock.anywhere/vision-extra", "qingdock.anywhere/vision", "qingdock.anywhere/vision-direct"]);
+        let question =
+            registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
+        let pasted = registry.query_home_vision(
+            &settings,
+            HomeVisionScope::ComposeOnly,
+            " ViSioN ",
+            identity,
+        );
+        assert_eq!(
+            question
+                .iter()
+                .map(|(_, hit)| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "qingdock.anywhere/vision-extra",
+                "qingdock.anywhere/vision",
+                "qingdock.anywhere/vision-direct"
+            ]
+        );
         assert!(question[2].0.contains("直接发送图片"));
-        assert_eq!(pasted.iter().map(|(_, hit)| hit.id.as_str()).collect::<Vec<_>>(),
-            ["qingdock.anywhere/vision", "qingdock.anywhere/vision-extra"]);
+        assert_eq!(
+            pasted
+                .iter()
+                .map(|(_, hit)| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["qingdock.anywhere/vision", "qingdock.anywhere/vision-extra"]
+        );
         assert!(pasted[0].0.contains("[vision]") && pasted[1].0.contains("[vision-extra]"));
         assert!(pasted[0].1 == question[1].1 && pasted[1].1 == question[0].1);
         let raw = ">vision 提问 🦊  ";
@@ -4152,24 +5631,42 @@ mod text_preset_dispatch_tests {
         assert!(text.iter().any(|hit| hit.id == pasted[0].1.id
             && matches!(&hit.run, Run::TextPreset(preset) if preset == &pasted[0].1.preset)
             && hit.input == "提问 🦊  "));
-        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
-            "not a preset", identity).is_empty());
+        assert!(registry
+            .query_home_vision(
+                &settings,
+                HomeVisionScope::ComposeOnly,
+                "not a preset",
+                identity
+            )
+            .is_empty());
 
         let mut hidden = Registry::load(&settings, &sample, &sample);
         let hidden_raw = r#"{"qingdock.anywhere":{"HideLauncher":true}}"#;
-        hidden.visibility = Visibility::Saved { raw: hidden_raw.into(), hidden: serde_json::from_str(hidden_raw).unwrap() };
-        assert!(hidden.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity).is_empty());
+        hidden.visibility = Visibility::Saved {
+            raw: hidden_raw.into(),
+            hidden: serde_json::from_str(hidden_raw).unwrap(),
+        };
+        assert!(hidden
+            .query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity)
+            .is_empty());
         let mut disabled = Registry::default();
         let disabled_raw = r#"{"qingdock.anywhere":false}"#;
-        disabled.state = EnabledState::Saved { raw: disabled_raw.into(), values: parse_enabled_state_json(disabled_raw).unwrap() };
+        disabled.state = EnabledState::Saved {
+            raw: disabled_raw.into(),
+            values: parse_enabled_state_json(disabled_raw).unwrap(),
+        };
         disabled.package(&manifest(BUILTIN_ANYWHERE).unwrap(), None, true);
         assert!(!disabled.enabled(ANYWHERE));
-        assert!(disabled.query_home_vision(&settings, HomeVisionScope::ComposeOnly, "", identity).is_empty());
+        assert!(disabled
+            .query_home_vision(&settings, HomeVisionScope::ComposeOnly, "", identity)
+            .is_empty());
     }
 
     #[test]
     fn typed_vision_direct_recency_is_mode_scoped_and_promotes_before_shortlist() {
-        use crate::launcher_history::{home_vision_key, AppHistory, HOME_VISION_HISTORY, PRESET_HISTORY};
+        use crate::launcher_history::{
+            home_vision_key, AppHistory, HOME_VISION_HISTORY, PRESET_HISTORY,
+        };
 
         let mut settings = home_vision_settings();
         settings.presets[0].history_id = Some("a".repeat(32));
@@ -4186,9 +5683,12 @@ mod text_preset_dispatch_tests {
         let missing = "d".repeat(32);
         let mut history = AppHistory::default();
         for (group, id) in [
-            (HOME_VISION_HISTORY, oldest.as_str()), (HOME_VISION_HISTORY, newest.as_str()),
-            (PRESET_HISTORY, text.as_str()), (HOME_VISION_HISTORY, "a".repeat(32).as_str()),
-            (HOME_VISION_HISTORY, missing.as_str()), (HOME_VISION_HISTORY, "malformed"),
+            (HOME_VISION_HISTORY, oldest.as_str()),
+            (HOME_VISION_HISTORY, newest.as_str()),
+            (PRESET_HISTORY, text.as_str()),
+            (HOME_VISION_HISTORY, "a".repeat(32).as_str()),
+            (HOME_VISION_HISTORY, missing.as_str()),
+            (HOME_VISION_HISTORY, "malformed"),
         ] {
             assert!(history.complete_action(Some((group.into(), id.into())), true));
         }
@@ -4201,25 +5701,62 @@ mod text_preset_dispatch_tests {
         let identity = |s: &str, _: usize| s.to_string();
         let ranked = |settings: &Settings, scope, filter| {
             let eligible = settings.eligible_preset_history_ids();
-            registry.query_home_vision_ranked(settings, scope, filter, None, identity,
-                |p| home_vision_key(p, &eligible).and_then(|key| order.action(key)))
-                .into_iter().map(|(_, row)| row.preset.keyword).collect::<Vec<_>>()
+            registry
+                .query_home_vision_ranked(settings, scope, filter, None, identity, |p| {
+                    home_vision_key(p, &eligible).and_then(|key| order.action(key))
+                })
+                .into_iter()
+                .map(|(_, row)| row.preset.keyword)
+                .collect::<Vec<_>>()
         };
         let normal = ranked(&settings, HomeVisionScope::QuestionAndImage, "");
         assert_eq!(normal.len(), 40);
-        assert_eq!(&normal[..6], ["vision-41", "vision-40", "vision-extra", "vision", "vision-direct", "vision-00"]);
-        assert_eq!(ranked(&settings, HomeVisionScope::ComposeOnly, ""), ["vision-extra", "vision"]);
-        assert_eq!(ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-9"), Vec::<String>::new());
-        assert_eq!(ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-40"), ["vision-40"]);
-        let original = registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
-        let frozen: Vec<_> = original.into_iter().map(|(_, candidate)| candidate).collect();
+        assert_eq!(
+            &normal[..6],
+            [
+                "vision-41",
+                "vision-40",
+                "vision-extra",
+                "vision",
+                "vision-direct",
+                "vision-00"
+            ]
+        );
+        assert_eq!(
+            ranked(&settings, HomeVisionScope::ComposeOnly, ""),
+            ["vision-extra", "vision"]
+        );
+        assert_eq!(
+            ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-9"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ranked(&settings, HomeVisionScope::QuestionAndImage, "vision-40"),
+            ["vision-40"]
+        );
+        let original =
+            registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity);
+        let frozen: Vec<_> = original
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
         assert_eq!(frozen.len(), 40);
-        assert!(!frozen.iter().any(|row| ["vision-40", "vision-41"].contains(&row.preset.keyword.as_str())));
+        assert!(!frozen
+            .iter()
+            .any(|row| ["vision-40", "vision-41"].contains(&row.preset.keyword.as_str())));
         let with_frozen = |settings: &Settings| {
             let eligible = settings.eligible_preset_history_ids();
-            registry.query_home_vision_question(settings, HomeVisionScope::QuestionAndImage, Some(&frozen), identity,
-                |p| home_vision_key(p, &eligible).and_then(|key| order.action(key)))
-                .into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+            registry
+                .query_home_vision_question(
+                    settings,
+                    HomeVisionScope::QuestionAndImage,
+                    Some(&frozen),
+                    identity,
+                    |p| home_vision_key(p, &eligible).and_then(|key| order.action(key)),
+                )
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>()
         };
         let pinned = with_frozen(&settings);
         assert_eq!(pinned.len(), frozen.len());
@@ -4231,8 +5768,8 @@ mod text_preset_dispatch_tests {
         let pinned = with_frozen(&collided);
         assert_eq!(pinned.len(), 39);
         assert!(pinned == frozen[..39]); // collisions still count globally
-        // Even an inadmissible preset with a duplicate persistent ID poisons
-        // history for that identity, without changing valid candidate grants.
+                                         // Even an inadmissible preset with a duplicate persistent ID poisons
+                                         // history for that identity, without changing valid candidate grants.
         settings.presets[3].history_id = Some(newest);
         let dup = ranked(&settings, HomeVisionScope::QuestionAndImage, "");
         assert_eq!(dup[0], "vision-40");
@@ -4248,18 +5785,35 @@ mod text_preset_dispatch_tests {
         let prefix = "x".repeat(26);
         settings.presets[0].keyword = format!("{prefix}-first");
         settings.presets[1].keyword = format!("{prefix}-second");
-        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
-            &settings.presets[0].keyword, identity).is_empty());
-        assert_eq!(registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage,
-            "", identity).len(), 1);
+        assert!(registry
+            .query_home_vision(
+                &settings,
+                HomeVisionScope::ComposeOnly,
+                &settings.presets[0].keyword,
+                identity
+            )
+            .is_empty());
+        assert_eq!(
+            registry
+                .query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity)
+                .len(),
+            1
+        );
         settings.presets[0].keyword = "Duplicate".into();
         settings.presets[1].keyword = "duplicate".into();
         settings.presets[1].name = "另一个显示名".into();
-        assert!(registry.query_home_vision(&settings, HomeVisionScope::ComposeOnly,
-            "duplicate", identity).is_empty());
+        assert!(registry
+            .query_home_vision(
+                &settings,
+                HomeVisionScope::ComposeOnly,
+                "duplicate",
+                identity
+            )
+            .is_empty());
         settings.revoke_vision_connection(&settings.providers[0].id.clone());
-        assert!(registry.query_home_vision(&settings, HomeVisionScope::QuestionAndImage,
-            "", identity).is_empty());
+        assert!(registry
+            .query_home_vision(&settings, HomeVisionScope::QuestionAndImage, "", identity)
+            .is_empty());
     }
 
     #[test]
@@ -4267,43 +5821,100 @@ mod text_preset_dispatch_tests {
         let mut settings = Settings::default();
         settings.providers[0].model = "owned-text-fixture".into();
         let provider = settings.providers[0].id.clone();
-        let preset = core::Preset { history_id: None, keyword: "dispatch-fixture".into(),
-            name: "合成文字预设".into(), system_prompt: String::new(), provider: Some(provider),
-            web_url: None, quick_reply: true, text_dispatch: Some(core::TextDispatch {
-                mode: core::TextDispatchMode::Compose, home: true, super_panel: false, question_image: false, super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false, super_panel_png_direct: false, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false,
-            }) };
+        let preset = core::Preset {
+            history_id: None,
+            keyword: "dispatch-fixture".into(),
+            name: "合成文字预设".into(),
+            system_prompt: String::new(),
+            provider: Some(provider),
+            web_url: None,
+            quick_reply: true,
+            text_dispatch: Some(core::TextDispatch {
+                mode: core::TextDispatchMode::Compose,
+                home: true,
+                super_panel: false,
+                question_image: false,
+                super_panel_file_body: false,
+                super_panel_file_direct: false,
+                super_panel_png: false,
+                super_panel_png_direct: false,
+                super_panel_jpeg: false,
+                super_panel_jpeg_direct: false,
+                super_panel_jpeg_downsample: false,
+            }),
+        };
         settings.presets.push(preset.clone());
         let empty = std::env::temp_dir().join("QingDock-CI-Empty");
         let registry = Registry::load(&settings, &empty, &empty);
-        let is_opt_in = |hit: &Match| matches!(&hit.run, Run::TextPreset(current) if current == &preset);
+        let is_opt_in =
+            |hit: &Match| matches!(&hit.run, Run::TextPreset(current) if current == &preset);
         let text = HostInput::text("dispatch-fixture 保留 🦊").unwrap();
         let hits = registry.query_launcher_input(&text, true, ">dispatch-fixture 保留 🦊  ");
-        assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == "保留 🦊  "));
+        assert!(hits
+            .iter()
+            .any(|hit| is_opt_in(hit) && hit.input == "保留 🦊  "));
         let natural = registry.query_launcher_input(&text, false, "  dispatch-fixture 保留 🦊  ");
-        assert!(natural.iter().any(|hit| is_opt_in(hit) && hit.input == "  dispatch-fixture 保留 🦊  "));
+        assert!(natural
+            .iter()
+            .any(|hit| is_opt_in(hit) && hit.input == "  dispatch-fixture 保留 🦊  "));
         let inconsistent = registry.query_launcher_input(&text, true, "dispatch-fixture 保留 🦊  ");
-        assert!(inconsistent.iter().any(|hit| is_opt_in(hit) && hit.input == "dispatch-fixture 保留 🦊  "));
-        for exact in ["> quote 🦊  ", ">>dispatch-fixture 保留 🦊  ",
-            "> dispatch-fixture 保留 🦊  ", "   >dispatch-fixture 保留 🦊  ", ">other-alias 原文  ",
-            ">dispatch-fixture-long 原文  "]
-        {
+        assert!(inconsistent
+            .iter()
+            .any(|hit| is_opt_in(hit) && hit.input == "dispatch-fixture 保留 🦊  "));
+        for exact in [
+            "> quote 🦊  ",
+            ">>dispatch-fixture 保留 🦊  ",
+            "> dispatch-fixture 保留 🦊  ",
+            "   >dispatch-fixture 保留 🦊  ",
+            ">other-alias 原文  ",
+            ">dispatch-fixture-long 原文  ",
+        ] {
             let (normalized, command_only) = launcher_text_query(exact);
             let input = HostInput::text(normalized).unwrap();
             let hits = registry.query_launcher_input(&input, command_only, exact);
-            assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == exact), "did not preserve {exact:?}");
+            assert!(
+                hits.iter().any(|hit| is_opt_in(hit) && hit.input == exact),
+                "did not preserve {exact:?}"
+            );
         }
         let phrase = HostInput::text("保留 🦊").unwrap();
         let hits = registry.query_launcher_input(&phrase, false, "  保留 🦊  ");
-        assert!(hits.iter().any(|hit| is_opt_in(hit) && hit.input == "  保留 🦊  "));
-        assert!(registry.query_pick(&phrase, &[]).iter().all(|hit| !is_opt_in(hit)));
-        assert!(registry.query_input(Surface::Launcher, &HostInput::None, false).iter().all(|hit| !is_opt_in(hit)));
-        assert!(registry.query_launcher_input(&HostInput::text("dispatch-fixture").unwrap(), true, ">dispatch-fixture")
-            .iter().all(|hit| !is_opt_in(hit)));
-        let image = HostInput::image(crate::host_input::ImageMetadata::new(4, 4, crate::host_input::ImageFormat::Png).unwrap());
-        assert!(registry.query_input(Surface::Launcher, &image, false).iter().all(|hit| !is_opt_in(hit)));
+        assert!(hits
+            .iter()
+            .any(|hit| is_opt_in(hit) && hit.input == "  保留 🦊  "));
+        assert!(registry
+            .query_pick(&phrase, &[])
+            .iter()
+            .all(|hit| !is_opt_in(hit)));
+        assert!(registry
+            .query_input(Surface::Launcher, &HostInput::None, false)
+            .iter()
+            .all(|hit| !is_opt_in(hit)));
+        assert!(registry
+            .query_launcher_input(
+                &HostInput::text("dispatch-fixture").unwrap(),
+                true,
+                ">dispatch-fixture"
+            )
+            .iter()
+            .all(|hit| !is_opt_in(hit)));
+        let image = HostInput::image(
+            crate::host_input::ImageMetadata::new(4, 4, crate::host_input::ImageFormat::Png)
+                .unwrap(),
+        );
+        assert!(registry
+            .query_input(Surface::Launcher, &image, false)
+            .iter()
+            .all(|hit| !is_opt_in(hit)));
         let files = HostInput::files(vec![empty.join("sample.txt")]).unwrap();
-        assert!(registry.query_pick(&files, &[ShellItemKind::File]).iter().all(|hit| !is_opt_in(hit)));
-        assert!(registry.query_input(Surface::Launcher, &phrase, false).iter().any(|hit| matches!(hit.run, Run::Preset(_))));
+        assert!(registry
+            .query_pick(&files, &[ShellItemKind::File])
+            .iter()
+            .all(|hit| !is_opt_in(hit)));
+        assert!(registry
+            .query_input(Surface::Launcher, &phrase, false)
+            .iter()
+            .any(|hit| matches!(hit.run, Run::Preset(_))));
     }
 
     #[test]
@@ -4312,7 +5923,9 @@ mod text_preset_dispatch_tests {
         let _ = std::fs::remove_dir_all(&root);
         let ext_dir = root.join("plugins").join("alias-tool");
         std::fs::create_dir_all(&ext_dir).unwrap();
-        std::fs::write(ext_dir.join("plugin.json"), r#"{
+        std::fs::write(
+            ext_dir.join("plugin.json"),
+            r#"{
             "ApiVersion": 1,
             "Id": "fixture.alias",
             "Name": "别名测试工具",
@@ -4325,56 +5938,100 @@ mod text_preset_dispatch_tests {
                 "Run": { "Kind": "Process", "Path": "tool.ps1" },
                 "Match": [{ "Kind": "Keyword", "Value": "orig", "Surfaces": ["Launcher"] }]
             }]
-        }"#).unwrap();
-        std::fs::write(root.join("plugins-enabled.json"), r#"{"fixture.alias":true}"#).unwrap();
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugins-enabled.json"),
+            r#"{"fixture.alias":true}"#,
+        )
+        .unwrap();
 
         let mut settings = Settings::default();
-        settings.action_aliases.insert("qingdock.shortcuts/echo".into(), vec!["huixian".into()]);
-        settings.action_aliases.insert("core/home/anywhere-settings".into(), vec!["aaset".into()]);
-        settings.action_aliases.insert(PICK_QUICK_WORKBENCH.into(), vec!["should-not-leak".into()]);
-        settings.action_aliases.insert("fixture.alias/run".into(), vec!["extalias".into()]);
-        std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+        settings
+            .action_aliases
+            .insert("qingdock.shortcuts/echo".into(), vec!["huixian".into()]);
+        settings
+            .action_aliases
+            .insert("core/home/anywhere-settings".into(), vec!["aaset".into()]);
+        settings
+            .action_aliases
+            .insert(PICK_QUICK_WORKBENCH.into(), vec!["should-not-leak".into()]);
+        settings
+            .action_aliases
+            .insert("fixture.alias/run".into(), vec!["extalias".into()]);
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
 
         let registry = Registry::load(&settings, &root, &root);
         // Shortcut alias works in Home and QuickWorkbench with payload extraction.
         let input = HostInput::text("huixian 轻坞").unwrap();
-        let home_hit = registry.query_launcher_input(&input, false, "huixian 轻坞")
-            .into_iter().find(|hit| hit.id == "qingdock.shortcuts/echo").expect("shortcut alias hit");
+        let home_hit = registry
+            .query_launcher_input(&input, false, "huixian 轻坞")
+            .into_iter()
+            .find(|hit| hit.id == "qingdock.shortcuts/echo")
+            .expect("shortcut alias hit");
         assert_eq!(home_hit.input, "轻坞");
         assert_eq!(home_hit.score, EXACT_KEYWORD_SCORE);
-        assert!(registry.query_quick_workbench(&input, false).iter().any(|hit| hit.input == "轻坞"));
+        assert!(registry
+            .query_quick_workbench(&input, false)
+            .iter()
+            .any(|hit| hit.input == "轻坞"));
 
         // Command-only action alias matches bare alias, not alias with tail text.
         let bare = HostInput::text("aaset").unwrap();
-        assert!(registry.query_launcher_input(&bare, false, "aaset")
-            .iter().any(|hit| hit.id == "core/home/anywhere-settings" && hit.input.is_empty()));
+        assert!(registry
+            .query_launcher_input(&bare, false, "aaset")
+            .iter()
+            .any(|hit| hit.id == "core/home/anywhere-settings" && hit.input.is_empty()));
         let with_tail = HostInput::text("aaset extra").unwrap();
-        assert!(!registry.query_launcher_input(&with_tail, false, "aaset extra")
-            .iter().any(|hit| hit.id == "core/home/anywhere-settings"));
+        assert!(!registry
+            .query_launcher_input(&with_tail, false, "aaset extra")
+            .iter()
+            .any(|hit| hit.id == "core/home/anywhere-settings"));
 
         // Selection-only action must not gain a Launcher alias.
         let leaked = HostInput::text("should-not-leak").unwrap();
-        assert!(!registry.query_launcher_input(&leaked, false, "should-not-leak")
-            .iter().any(|hit| hit.id == PICK_QUICK_WORKBENCH));
+        assert!(!registry
+            .query_launcher_input(&leaked, false, "should-not-leak")
+            .iter()
+            .any(|hit| hit.id == PICK_QUICK_WORKBENCH));
 
         // External v1 alias matches and validates against disk config.json.
         let ext_in = HostInput::text("extalias payload").unwrap();
-        let ext_hit = registry.query_launcher_input(&ext_in, false, "extalias payload")
-            .into_iter().find(|hit| hit.id == "fixture.alias/run").expect("external alias hit");
+        let ext_hit = registry
+            .query_launcher_input(&ext_in, false, "extalias payload")
+            .into_iter()
+            .find(|hit| hit.id == "fixture.alias/run")
+            .expect("external alias hit");
         assert_eq!(ext_hit.input, "payload");
         assert!(Registry::external_match_is_current(&ext_hit, &ext_in, &[], &root).unwrap());
 
         // Removing the alias from disk invalidates the old external match.
         settings.action_aliases.remove("fixture.alias/run");
-        std::fs::write(root.join("config.json"), serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
         assert!(!Registry::external_match_is_current(&ext_hit, &ext_in, &[], &root).unwrap());
 
         // Conflict detection catches another action's existing keyword.
-        assert!(registry.action_alias_conflict("core/home/anywhere-settings", &["echo".into()]).is_some());
-        assert!(registry.action_alias_conflict("qingdock.shortcuts/echo", &["echo".into()]).is_none());
+        assert!(registry
+            .action_alias_conflict("core/home/anywhere-settings", &["echo".into()])
+            .is_some());
+        assert!(registry
+            .action_alias_conflict("qingdock.shortcuts/echo", &["echo".into()])
+            .is_none());
 
         // Hotkey targets resolve cleanly.
-        assert_eq!(registry.action_hotkey_target(PICK_QUICK_WORKBENCH), Some(ActionHotkeyTarget::OpenQuickWorkbench));
+        assert_eq!(
+            registry.action_hotkey_target(PICK_QUICK_WORKBENCH),
+            Some(ActionHotkeyTarget::OpenQuickWorkbench)
+        );
         assert!(matches!(
             registry.action_hotkey_target("qingdock.shortcuts/echo"),
             Some(ActionHotkeyTarget::LauncherQuery { ref id, .. }) if id == "qingdock.shortcuts/echo"

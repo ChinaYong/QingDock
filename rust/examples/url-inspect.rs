@@ -24,9 +24,14 @@ fn run() -> Result<(), String> {
         return Err("不能识别插件动作".into());
     }
     let u = url_input::parse(r.text.trim()).ok_or("请输入有效的 http(s) 网址。")?;
-    println!("协议：{}\n主机：{}\n端口：{}\n路径：{}\n查询参数数量：{}",
-        u.scheme(), u.host_str().unwrap_or(""), u.port_or_known_default().unwrap_or(0),
-        u.path(), u.query_pairs().count());
+    println!(
+        "协议：{}\n主机：{}\n端口：{}\n路径：{}\n查询参数数量：{}",
+        u.scheme(),
+        u.host_str().unwrap_or(""),
+        u.port_or_known_default().unwrap_or(0),
+        u.path(),
+        u.query_pairs().count()
+    );
     for (name, value) in u.query_pairs() {
         println!("  {}={}", name.escape_debug(), value.escape_debug());
     }

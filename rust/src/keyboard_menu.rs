@@ -13,7 +13,12 @@ pub struct BoxRect {
 
 impl BoxRect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     pub const fn width(self) -> i32 {
@@ -121,7 +126,9 @@ impl SuppressedContextKeyup {
         view_tag: u8,
         still_owned_foreground: bool,
     ) -> bool {
-        let Some(saved) = *slot else { return false; };
+        let Some(saved) = *slot else {
+            return false;
+        };
         if !still_owned_foreground || saved.view_tag != view_tag {
             *slot = None;
             return false;
@@ -266,7 +273,11 @@ pub fn menu_watchdog_step(
     if elapsed_ms.saturating_sub(seen_ms) >= budget.after_popup_ms {
         return MenuWatchdogStep::Timeout(if acted { Close } else { Action });
     }
-    if menu_visible && !acted { MenuWatchdogStep::Act } else { MenuWatchdogStep::Wait }
+    if menu_visible && !acted {
+        MenuWatchdogStep::Act
+    } else {
+        MenuWatchdogStep::Wait
+    }
 }
 
 #[cfg(test)]
@@ -284,7 +295,10 @@ mod tests {
         assert!(needs_reveal(BoxRect::new(0, -8, 540, 24), client));
         assert!(needs_reveal(BoxRect::new(0, 260, 540, 292), client));
         assert!(needs_reveal(BoxRect::new(500, 40, 620, 96), client));
-        assert!(!needs_reveal(BoxRect::new(0, 40, 540, 72), BoxRect::default()));
+        assert!(!needs_reveal(
+            BoxRect::new(0, 40, 540, 72),
+            BoxRect::default()
+        ));
     }
 
     #[test]
@@ -374,19 +388,33 @@ mod tests {
     #[test]
     fn suppressed_context_keyup_survives_unrelated_releases_in_the_same_view() {
         for original in [0x5D, 0x79] {
-            let mut slot = Some(SuppressedContextKeyup { key: original, view_tag: 0 });
+            let mut slot = Some(SuppressedContextKeyup {
+                key: original,
+                view_tag: 0,
+            });
             for unrelated in [0x10, 0x41, 0x42] {
-                assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, unrelated, 0, true));
+                assert!(!SuppressedContextKeyup::consume_if_matching(
+                    &mut slot, unrelated, 0, true
+                ));
                 assert!(slot.is_some());
             }
-            assert!(SuppressedContextKeyup::consume_if_matching(&mut slot, original, 0, true));
+            assert!(SuppressedContextKeyup::consume_if_matching(
+                &mut slot, original, 0, true
+            ));
             assert_eq!(slot, None);
-            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, original, 0, true));
+            assert!(!SuppressedContextKeyup::consume_if_matching(
+                &mut slot, original, 0, true
+            ));
         }
 
         for (view, foreground) in [(1, true), (0, false)] {
-            let mut slot = Some(SuppressedContextKeyup { key: 0x5D, view_tag: 0 });
-            assert!(!SuppressedContextKeyup::consume_if_matching(&mut slot, 0x41, view, foreground));
+            let mut slot = Some(SuppressedContextKeyup {
+                key: 0x5D,
+                view_tag: 0,
+            });
+            assert!(!SuppressedContextKeyup::consume_if_matching(
+                &mut slot, 0x41, view, foreground
+            ));
             assert_eq!(slot, None);
         }
     }
@@ -425,9 +453,17 @@ mod tests {
         assert!(!tracked.is_active());
 
         tracked.on_open_candidate(0x1);
-        assert!(ImeProbe { tracked, ..ImeProbe::default() }.is_active());
+        assert!(ImeProbe {
+            tracked,
+            ..ImeProbe::default()
+        }
+        .is_active());
         tracked.on_close_candidate(0x1);
-        assert!(!ImeProbe { tracked, ..ImeProbe::default() }.is_active());
+        assert!(!ImeProbe {
+            tracked,
+            ..ImeProbe::default()
+        }
+        .is_active());
 
         tracked.on_open_candidate(0x3);
         tracked.reset();
@@ -437,25 +473,53 @@ mod tests {
     #[test]
     fn menu_watchdog_gives_a_cold_popup_its_full_escape_budget() {
         use MenuWatchdogStep::*;
-        let budget = MenuWatchdogBudget { popup_ms: 1000, after_popup_ms: 400, total_ms: 1400 };
-        let step = |ms, popup, shown, acted| menu_watchdog_step(ms, popup, shown, acted, false, budget);
+        let budget = MenuWatchdogBudget {
+            popup_ms: 1000,
+            after_popup_ms: 400,
+            total_ms: 1400,
+        };
+        let step =
+            |ms, popup, shown, acted| menu_watchdog_step(ms, popup, shown, acted, false, budget);
         assert_eq!(step(400, None, false, false), Wait);
         assert_eq!(step(595, Some(595), true, false), Act);
         assert_eq!(step(994, Some(595), true, true), Wait);
-        assert_eq!(step(995, Some(595), true, true), Timeout(MenuWatchdogTimeout::Close));
-        assert_eq!(step(1000, None, false, false), Timeout(MenuWatchdogTimeout::Popup));
-        assert_eq!(step(1000, Some(1000), true, false), Timeout(MenuWatchdogTimeout::Popup));
-        assert_eq!(step(1400, Some(999), true, true), Timeout(MenuWatchdogTimeout::Total));
+        assert_eq!(
+            step(995, Some(595), true, true),
+            Timeout(MenuWatchdogTimeout::Close)
+        );
+        assert_eq!(
+            step(1000, None, false, false),
+            Timeout(MenuWatchdogTimeout::Popup)
+        );
+        assert_eq!(
+            step(1000, Some(1000), true, false),
+            Timeout(MenuWatchdogTimeout::Popup)
+        );
+        assert_eq!(
+            step(1400, Some(999), true, true),
+            Timeout(MenuWatchdogTimeout::Total)
+        );
     }
 
     #[test]
     fn menu_watchdog_times_out_failed_action_and_rejects_unexpected_popups() {
         use MenuWatchdogStep::*;
-        let budget = MenuWatchdogBudget { popup_ms: 1000, after_popup_ms: 100, total_ms: 1100 };
-        assert_eq!(menu_watchdog_step(27, Some(27), true, false, false, budget), Act);
-        assert_eq!(menu_watchdog_step(127, Some(27), true, false, false, budget),
-            Timeout(MenuWatchdogTimeout::Action));
-        assert_eq!(menu_watchdog_step(27, Some(27), true, false, true, budget),
-            Timeout(MenuWatchdogTimeout::UnexpectedPopup));
+        let budget = MenuWatchdogBudget {
+            popup_ms: 1000,
+            after_popup_ms: 100,
+            total_ms: 1100,
+        };
+        assert_eq!(
+            menu_watchdog_step(27, Some(27), true, false, false, budget),
+            Act
+        );
+        assert_eq!(
+            menu_watchdog_step(127, Some(27), true, false, false, budget),
+            Timeout(MenuWatchdogTimeout::Action)
+        );
+        assert_eq!(
+            menu_watchdog_step(27, Some(27), true, false, true, budget),
+            Timeout(MenuWatchdogTimeout::UnexpectedPopup)
+        );
     }
 }

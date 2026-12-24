@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 /// Only a single ordinary drive-absolute item. This check is purely lexical,
 /// so rendering or ranking search rows never probes the disk.
 pub fn candidate(input: &HostInput) -> Option<PathBuf> {
-    let [one] = input.as_files()? else { return None; };
+    let [one] = input.as_files()? else {
+        return None;
+    };
     checked_path(one)
 }
 
@@ -20,10 +22,20 @@ pub use platform::reveal;
 #[cfg(windows)]
 mod platform {
     use super::checked_path;
-    use crate::{core::Res, native::{wide, wide_os}};
-    use std::{fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr::{null, null_mut}};
+    use crate::{
+        core::Res,
+        native::{wide, wide_os},
+    };
+    use std::{
+        fs,
+        os::windows::fs::MetadataExt,
+        path::{Path, PathBuf},
+        ptr::{null, null_mut},
+    };
     use windows_sys::Win32::{
-        Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{
+            GetDriveTypeW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
+        },
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
         UI::Shell::{Common::ITEMIDLIST, SHOpenFolderAndSelectItems, SHParseDisplayName},
     };
@@ -39,12 +51,20 @@ mod platform {
         }
     }
     impl Drop for Apartment {
-        fn drop(&mut self) { unsafe { CoUninitialize(); } }
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 
     struct ItemId(*mut ITEMIDLIST);
     impl Drop for ItemId {
-        fn drop(&mut self) { unsafe { CoTaskMemFree(self.0.cast()); } }
+        fn drop(&mut self) {
+            unsafe {
+                CoTaskMemFree(self.0.cast());
+            }
+        }
     }
 
     fn validate_local(path: &Path) -> Res<PathBuf> {
@@ -59,9 +79,12 @@ mod platform {
         }
         let mut current = PathBuf::from(drive);
         for (index, leaf) in text[3..].split('\\').enumerate() {
-            if index >= 96 { return Err("目录层数过多，未定位。".into()); }
+            if index >= 96 {
+                return Err("目录层数过多，未定位。".into());
+            }
             current.push(leaf);
-            let metadata = fs::symlink_metadata(&current).map_err(|_| "找不到此项目，或无法访问其位置。")?;
+            let metadata =
+                fs::symlink_metadata(&current).map_err(|_| "找不到此项目，或无法访问其位置。")?;
             let flags = metadata.file_attributes();
             if flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) != 0 {
                 return Err("未跟随链接、挂载点或仅在线的项目。".into());
@@ -73,12 +96,25 @@ mod platform {
     fn prepare(path: &Path) -> Res<ItemId> {
         let path = validate_local(path)?;
         let mut raw = null_mut();
-        let hr = unsafe { SHParseDisplayName(
-            wide_os(path.as_os_str())?.as_ptr(), null_mut(), &mut raw, 0, null_mut(),
-        ) };
+        let hr = unsafe {
+            SHParseDisplayName(
+                wide_os(path.as_os_str())?.as_ptr(),
+                null_mut(),
+                &mut raw,
+                0,
+                null_mut(),
+            )
+        };
         if hr < 0 || raw.is_null() {
-            if !raw.is_null() { unsafe { CoTaskMemFree(raw.cast()); } }
-            return Err(format!("资源管理器不能识别这个项目（0x{:08X}）。", hr as u32));
+            if !raw.is_null() {
+                unsafe {
+                    CoTaskMemFree(raw.cast());
+                }
+            }
+            return Err(format!(
+                "资源管理器不能识别这个项目（0x{:08X}）。",
+                hr as u32
+            ));
         }
         Ok(ItemId(raw))
     }
@@ -110,7 +146,10 @@ mod platform {
             let _apartment = Apartment::enter().unwrap();
             let item = prepare(&file).unwrap();
             let mut returned = [0u16; 260];
-            assert_ne!(unsafe { SHGetPathFromIDListW(item.0, returned.as_mut_ptr()) }, 0);
+            assert_ne!(
+                unsafe { SHGetPathFromIDListW(item.0, returned.as_mut_ptr()) },
+                0
+            );
             let length = returned.iter().position(|&c| c == 0).unwrap();
             let back = String::from_utf16(&returned[..length]).unwrap();
             // Windows TEMP can be reported using an 8.3 alias, while the
@@ -123,8 +162,13 @@ mod platform {
             drop(item);
             fs::remove_dir_all(&dir).unwrap();
             assert!(unicode_name, "Shell changed the fixture's Unicode name");
-            assert!(original.to_str().unwrap().eq_ignore_ascii_case(returned.to_str().unwrap()),
-                "Shell returned a different item: {original:?} versus {returned:?}");
+            assert!(
+                original
+                    .to_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case(returned.to_str().unwrap()),
+                "Shell returned a different item: {original:?} versus {returned:?}"
+            );
         }
     }
 }
@@ -138,18 +182,33 @@ mod tests {
         let file = PathBuf::from(r"C:\fixture-not-opened\笔记.txt");
         let one = HostInput::files(vec![file.clone()]).unwrap();
         assert_eq!(candidate(&one), Some(file.clone()));
-        let two = HostInput::files(vec![file.clone(), PathBuf::from(r"D:\fixture-not-opened\照片.jpg")]).unwrap();
+        let two = HostInput::files(vec![
+            file.clone(),
+            PathBuf::from(r"D:\fixture-not-opened\照片.jpg"),
+        ])
+        .unwrap();
         assert!(candidate(&two).is_none());
-        let share = HostInput::files(vec![PathBuf::from(r"\\example.invalid\share\note.txt")]).unwrap();
+        let share =
+            HostInput::files(vec![PathBuf::from(r"\\example.invalid\share\note.txt")]).unwrap();
         assert!(candidate(&share).is_none());
     }
 
     #[test]
     fn reveal_rejects_network_virtual_root_and_traversal_without_io() {
-        for bad in [r"\\server\share\note.txt", r"\\?\C:\a\file.txt", r"C:\",
-                    r"C:\a\..\note.txt", r"C:\folder\x.txt:stream", r"C:\folder\NUL", r"C:relative.txt"] {
+        for bad in [
+            r"\\server\share\note.txt",
+            r"\\?\C:\a\file.txt",
+            r"C:\",
+            r"C:\a\..\note.txt",
+            r"C:\folder\x.txt:stream",
+            r"C:\folder\NUL",
+            r"C:relative.txt",
+        ] {
             assert!(checked_path(Path::new(bad)).is_none(), "{bad}");
         }
-        assert_eq!(checked_path(Path::new(r"c:/一个目录/笔记.txt")).unwrap(), PathBuf::from(r"C:\一个目录\笔记.txt"));
+        assert_eq!(
+            checked_path(Path::new(r"c:/一个目录/笔记.txt")).unwrap(),
+            PathBuf::from(r"C:\一个目录\笔记.txt")
+        );
     }
 }

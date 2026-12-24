@@ -64,8 +64,7 @@ impl Thumbnail {
         if read_u16(data, 12)? != 1 || read_u32(data, 16)? != 0 || read_u32(data, 32)? != 0 {
             return None;
         }
-        if header >= V4_HEADER
-            && !matches!(read_u32(data, 56)?, LCS_SRGB | LCS_WINDOWS_COLOR_SPACE)
+        if header >= V4_HEADER && !matches!(read_u32(data, 56)?, LCS_SRGB | LCS_WINDOWS_COLOR_SPACE)
         {
             return None; // Do not interpret calibrated, embedded or linked profiles.
         }
@@ -91,7 +90,11 @@ impl Thumbnail {
         let mut pixels = Vec::with_capacity(capacity);
         for y in 0..thumb_height {
             let row = sample_at(y, height, thumb_height);
-            let source_row = if signed_height < 0 { row } else { height - 1 - row };
+            let source_row = if signed_height < 0 {
+                row
+            } else {
+                height - 1 - row
+            };
             let top = (source_row as usize).checked_mul(stride)?;
             for x in 0..thumb_width {
                 let column = sample_at(x, width, thumb_width) as usize;
@@ -122,7 +125,12 @@ fn fitted_size(width: u32, height: u32) -> (u32, u32) {
     fitted_size_in(width, height, MAX_THUMBNAIL_WIDTH, MAX_THUMBNAIL_HEIGHT)
 }
 
-pub(crate) fn fitted_size_in(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+pub(crate) fn fitted_size_in(
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
     // Callers already bound source dimensions and extents.
     if width <= max_width && height <= max_height {
         (width, height)
@@ -181,7 +189,10 @@ mod tests {
         let mut data = header(V5_HEADER, 2, -2, 32);
         data.extend([1, 2, 3, 0, 4, 5, 6, 21, 7, 8, 9, 42, 10, 11, 12, 255]);
         let result = Thumbnail::from_dib(&data, None).unwrap();
-        assert_eq!(result.pixels, [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
+        assert_eq!(
+            result.pixels,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
         assert!(!format!("{result:?}").contains("pixels"));
     }
 
@@ -210,13 +221,28 @@ mod tests {
         src.extend([0, 0, 0, 0]);
         assert!(Thumbnail::from_dib(&src, None).is_some());
         for (offset, value) in [
-            (0, 0), (0, 104), (0, u32::MAX), (4, 0), (4, u32::MAX), (8, 1 << 31),
-            (16, 3), (20, 3), (32, 1), (56, 0), (56, 0x4d42_4544), (56, 0x4c49_4e4b),
-            (112, 124), (116, 4), (120, 1),
+            (0, 0),
+            (0, 104),
+            (0, u32::MAX),
+            (4, 0),
+            (4, u32::MAX),
+            (8, 1 << 31),
+            (16, 3),
+            (20, 3),
+            (32, 1),
+            (56, 0),
+            (56, 0x4d42_4544),
+            (56, 0x4c49_4e4b),
+            (112, 124),
+            (116, 4),
+            (120, 1),
         ] {
             let mut altered = src.clone();
             set_u32(&mut altered, offset, value);
-            assert!(Thumbnail::from_dib(&altered, None).is_none(), "offset {offset}, value {value}");
+            assert!(
+                Thumbnail::from_dib(&altered, None).is_none(),
+                "offset {offset}, value {value}"
+            );
         }
         let mut bad_layout = src.clone();
         bad_layout[12] = 2;
@@ -231,7 +257,10 @@ mod tests {
         let mut data = header(INFO_HEADER, 1, 2, 24);
         data.extend([1, 2, 3, 0, 4, 5, 6, 0]);
         for end in 0..data.len() {
-            assert!(Thumbnail::from_dib(&data[..end], None).is_none(), "prefix length {end}");
+            assert!(
+                Thumbnail::from_dib(&data[..end], None).is_none(),
+                "prefix length {end}"
+            );
         }
         assert!(Thumbnail::from_dib(&data, None).is_some());
         assert!(Thumbnail::from_dib(&header(INFO_HEADER, 16_384, 1024, 32), None).is_none());

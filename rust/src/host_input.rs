@@ -8,7 +8,10 @@
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::{Path, PathBuf}};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 /// Same byte ceiling as the legacy string matcher.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -54,12 +57,18 @@ pub(crate) fn shell_selection(
     count: usize,
     item: impl FnMut(usize) -> Option<(PathBuf, ShellItemKind)>,
 ) -> Result<Option<(HostInput, Vec<ShellItemKind>)>, InputError> {
-    if count == 0 { return Ok(None); }
-    if count > MAX_FILE_COUNT { return Err(InputError::TooManyFiles); }
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > MAX_FILE_COUNT {
+        return Err(InputError::TooManyFiles);
+    }
     let (paths, kinds): (Vec<_>, Vec<_>) = (0..count)
-        .map(item).collect::<Option<Vec<_>>>()
+        .map(item)
+        .collect::<Option<Vec<_>>>()
         .ok_or(InputError::InvalidFilePath)?
-        .into_iter().unzip();
+        .into_iter()
+        .unzip();
     Ok(Some((HostInput::files(paths)?, kinds)))
 }
 
@@ -78,7 +87,8 @@ pub(crate) fn file_stems<'a>(
     }
 
     let paths = input.as_files()?;
-    if paths.is_empty() || paths.len() != kinds.len()
+    if paths.is_empty()
+        || paths.len() != kinds.len()
         || kinds.iter().any(|kind| *kind != ShellItemKind::File)
         || paths.iter().any(|path| stem(path).is_none())
     {
@@ -170,7 +180,9 @@ impl BoundedText {
 
 impl fmt::Debug for BoundedText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoundedText").field("byte_len", &self.0.len()).finish()
+        f.debug_struct("BoundedText")
+            .field("byte_len", &self.0.len())
+            .finish()
     }
 }
 
@@ -218,7 +230,9 @@ impl BoundedFiles {
 
 impl fmt::Debug for BoundedFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoundedFiles").field("count", &self.0.len()).finish()
+        f.debug_struct("BoundedFiles")
+            .field("count", &self.0.len())
+            .finish()
     }
 }
 
@@ -247,13 +261,18 @@ pub struct ImageMetadata {
 
 impl ImageMetadata {
     pub fn new(width: u32, height: u32, format: ImageFormat) -> Result<Self, InputError> {
-        if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION
+        {
             return Err(InputError::InvalidImageDimensions);
         }
         if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
             return Err(InputError::TooManyImagePixels);
         }
-        Ok(Self { width, height, format })
+        Ok(Self {
+            width,
+            height,
+            format,
+        })
     }
 
     pub fn width(&self) -> u32 {
@@ -408,7 +427,10 @@ impl MatchPolicy {
 
     pub fn matches(&self, input: &HostInput) -> bool {
         self.allows_kind(input.kind())
-            && input.as_text().zip(self.text.as_ref()).is_none_or(|(text, predicate)| predicate.matches(text))
+            && input
+                .as_text()
+                .zip(self.text.as_ref())
+                .is_none_or(|(text, predicate)| predicate.matches(text))
     }
 }
 
@@ -444,8 +466,14 @@ mod tests {
         let input = HostInput::text(text.clone()).unwrap();
         assert_eq!(input.as_text(), Some(text.as_str()));
         assert_eq!(HostInput::text(text + "A"), Err(InputError::TextTooLong));
-        assert_eq!(HostInput::text("foo\0bar"), Err(InputError::TextContainsNul));
-        assert_eq!(HostInput::text("行\n\t文").unwrap().as_text(), Some("行\n\t文"));
+        assert_eq!(
+            HostInput::text("foo\0bar"),
+            Err(InputError::TextContainsNul)
+        );
+        assert_eq!(
+            HostInput::text("行\n\t文").unwrap().as_text(),
+            Some("行\n\t文")
+        );
     }
 
     #[test]
@@ -454,13 +482,24 @@ mod tests {
             (path("目录.png"), ShellItemKind::Folder),
             (path("图.PNG"), ShellItemKind::File),
         ];
-        let (input, kinds) = shell_selection(2, |i| Some(entries[i].clone())).unwrap().unwrap();
-        assert_eq!(input.as_files().unwrap(), &[entries[0].0.clone(), entries[1].0.clone()]);
+        let (input, kinds) = shell_selection(2, |i| Some(entries[i].clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            input.as_files().unwrap(),
+            &[entries[0].0.clone(), entries[1].0.clone()]
+        );
         assert_eq!(kinds, [ShellItemKind::Folder, ShellItemKind::File]);
-        assert_eq!(shell_selection(0, |_| panic!("empty selection should not read items")), Ok(None));
+        assert_eq!(
+            shell_selection(0, |_| panic!("empty selection should not read items")),
+            Ok(None)
+        );
         assert!(shell_selection(1, |_| None).is_err());
         assert!(shell_selection(2, |i| (i == 0).then(|| entries[0].clone())).is_err());
-        assert!(shell_selection(MAX_FILE_COUNT + 1, |_| panic!("oversized selection should not read items")).is_err());
+        assert!(shell_selection(MAX_FILE_COUNT + 1, |_| panic!(
+            "oversized selection should not read items"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -470,7 +509,9 @@ mod tests {
         assert_eq!(input.kind(), InputKind::FileList);
         assert_eq!(input.as_files(), Some(values.as_slice()));
         assert_eq!(input.as_text(), None);
-        let HostInput::FileList(owned) = input else { panic!("expected files"); };
+        let HostInput::FileList(owned) = input else {
+            panic!("expected files");
+        };
         assert_eq!(owned.into_paths(), values);
     }
 
@@ -509,14 +550,22 @@ mod tests {
         let payload = HostInput::image(metadata);
         assert_eq!(payload.kind(), InputKind::Image);
         assert_eq!(payload.as_image(), Some(&metadata));
-        assert_eq!((metadata.width(), metadata.height(), metadata.format()), (3840, 2160, ImageFormat::Dib));
+        assert_eq!(
+            (metadata.width(), metadata.height(), metadata.format()),
+            (3840, 2160, ImageFormat::Dib)
+        );
         assert_eq!(metadata.pixels(), 3840 * 2160);
         assert!(ImageMetadata::new(8192, 8192, ImageFormat::Png).is_ok());
         assert_eq!(
             ImageMetadata::new(8192, 8193, ImageFormat::Png),
             Err(InputError::TooManyImagePixels)
         );
-        for (w, h) in [(0, 480), (1, 0), (u32::MAX, 12), (320, MAX_IMAGE_DIMENSION + 1)] {
+        for (w, h) in [
+            (0, 480),
+            (1, 0),
+            (u32::MAX, 12),
+            (320, MAX_IMAGE_DIMENSION + 1),
+        ] {
             assert_eq!(
                 ImageMetadata::new(w, h, ImageFormat::Unknown),
                 Err(InputError::InvalidImageDimensions)
@@ -527,7 +576,11 @@ mod tests {
     #[test]
     fn debug_does_not_expose_text_or_paths() {
         assert!(!format!("{:?}", HostInput::text("private-text").unwrap()).contains("private-text"));
-        assert!(!format!("{:?}", HostInput::files(vec![path("private-file")]).unwrap()).contains("private-file"));
+        assert!(!format!(
+            "{:?}",
+            HostInput::files(vec![path("private-file")]).unwrap()
+        )
+        .contains("private-file"));
     }
 
     #[test]
@@ -568,25 +621,45 @@ mod tests {
         assert!(!exact.matches(&HostInput::text("你好; echo ").unwrap()));
         assert!(!exact.matches(&HostInput::files(vec![path("你好; echo")]).unwrap()));
         assert!(!exact.matches(&HostInput::None));
-        assert!(MatchPolicy::text(TextPredicate::prefix("甲").unwrap()).matches(&HostInput::text("甲乙").unwrap()));
-        assert!(MatchPolicy::text(TextPredicate::contains("音").unwrap()).matches(&HostInput::text("词：拼音。").unwrap()));
-        assert!(MatchPolicy::text(TextPredicate::regex(r"^编号：\d{4}$").unwrap()).matches(&HostInput::text("编号：0123").unwrap()));
-        assert!(!MatchPolicy::text(TextPredicate::non_empty()).matches(&HostInput::text(" \n\t　").unwrap()));
+        assert!(MatchPolicy::text(TextPredicate::prefix("甲").unwrap())
+            .matches(&HostInput::text("甲乙").unwrap()));
+        assert!(MatchPolicy::text(TextPredicate::contains("音").unwrap())
+            .matches(&HostInput::text("词：拼音。").unwrap()));
+        assert!(
+            MatchPolicy::text(TextPredicate::regex(r"^编号：\d{4}$").unwrap())
+                .matches(&HostInput::text("编号：0123").unwrap())
+        );
+        assert!(!MatchPolicy::text(TextPredicate::non_empty())
+            .matches(&HostInput::text(" \n\t　").unwrap()));
         assert!(MatchPolicy::text(TextPredicate::any()).matches(&HostInput::text("").unwrap()));
     }
 
     #[test]
     fn predicate_limitations_and_mixed_kind_opt_in_are_explicit() {
-        assert!(matches!(TextPredicate::contains(""), Err(InputError::InvalidPredicate)));
-        assert!(matches!(TextPredicate::exact("x".repeat(MAX_PREDICATE_BYTES + 1)), Err(InputError::InvalidPredicate)));
-        assert!(matches!(TextPredicate::prefix("x\0"), Err(InputError::InvalidPredicate)));
-        assert!(matches!(TextPredicate::regex("("), Err(InputError::InvalidRegex)));
+        assert!(matches!(
+            TextPredicate::contains(""),
+            Err(InputError::InvalidPredicate)
+        ));
+        assert!(matches!(
+            TextPredicate::exact("x".repeat(MAX_PREDICATE_BYTES + 1)),
+            Err(InputError::InvalidPredicate)
+        ));
+        assert!(matches!(
+            TextPredicate::prefix("x\0"),
+            Err(InputError::InvalidPredicate)
+        ));
+        assert!(matches!(
+            TextPredicate::regex("("),
+            Err(InputError::InvalidRegex)
+        ));
         let files = HostInput::files(vec![path("some file")]).unwrap();
-        let mixed = MatchPolicy::kinds(&[InputKind::Text, InputKind::FileList]).with_text_predicate(TextPredicate::non_empty());
+        let mixed = MatchPolicy::kinds(&[InputKind::Text, InputKind::FileList])
+            .with_text_predicate(TextPredicate::non_empty());
         assert!(mixed.matches(&files));
         assert!(!mixed.matches(&HostInput::text("").unwrap()));
         assert!(mixed.matches(&HostInput::text("normal").unwrap()));
-        let file_only = MatchPolicy::kinds(&[InputKind::FileList]).with_text_predicate(TextPredicate::any());
+        let file_only =
+            MatchPolicy::kinds(&[InputKind::FileList]).with_text_predicate(TextPredicate::any());
         assert!(!file_only.matches(&HostInput::text("normal").unwrap()));
     }
 }

@@ -54,7 +54,9 @@ pub(crate) fn http_failure(status: u32, wait_seconds: Option<u32>) -> String {
         _ => "请求未成功，请检查服务地址、模型和配置。",
     };
     let mut message = format!("模型返回 HTTP {status}。{hint}");
-    if let Some(seconds) = wait_seconds.filter(|s| (1..=3600).contains(s) && matches!(status, 429 | 503)) {
+    if let Some(seconds) =
+        wait_seconds.filter(|s| (1..=3600).contains(s) && matches!(status, 429 | 503))
+    {
         message.push_str(&format!(" 服务建议等待约 {seconds} 秒。"));
     }
     message
@@ -101,11 +103,22 @@ pub fn ask_scoped(
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let saved_key = credentials::read(&credentials::target(scope, provider)?)?;
-    ask_inner(provider, saved_key, turns, cancel, auto, require_remote_key, on_delta)
+    ask_inner(
+        provider,
+        saved_key,
+        turns,
+        cancel,
+        auto,
+        require_remote_key,
+        on_delta,
+    )
 }
 
 pub(crate) fn ask_host_translation(
-    provider: &Provider, scope: &Path, turns: &[Turn], cancel: &AtomicBool,
+    provider: &Provider,
+    scope: &Path,
+    turns: &[Turn],
+    cancel: &AtomicBool,
     auto: Option<&TranslationPermit>,
     on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
@@ -136,38 +149,103 @@ fn post_machine_translation(
     permit: &TranslationPermit,
 ) -> Res<Vec<u8>> {
     const MAX_REPLY: u64 = 128 * 1024;
-    if cancel.load(Ordering::Acquire) || !permit.is_current() { return Err("本次翻译已取消。".into()); }
+    if cancel.load(Ordering::Acquire) || !permit.is_current() {
+        return Err("本次翻译已取消。".into());
+    }
     let host = wide(url.host_str().ok_or("在线机翻地址无效。")?);
     let path = wide(&url[url::Position::BeforePath..]);
     let method = wide("POST");
     let agent = wide("QingDock/Translator");
     let headers = wide(headers);
     let https = url.scheme() == "https";
-    let access = if https { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY } else { WINHTTP_ACCESS_TYPE_NO_PROXY };
+    let access = if https {
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
+    };
     unsafe {
-        let session = make(WinHttpOpen(agent.as_ptr(), access, null(), null(), 0), "无法初始化在线机翻")?;
-        check(WinHttpSetTimeouts(session.0, 4000, 4000, 6000, 8000), "无法设置机翻超时")?;
-        let connection = make(WinHttpConnect(session.0, host.as_ptr(),
-            url.port_or_known_default().ok_or("在线机翻端口无效。")?, 0), "无法连接机翻服务")?;
-        let request = make(WinHttpOpenRequest(connection.0, method.as_ptr(), path.as_ptr(), null(),
-            null(), null(), if https { WINHTTP_FLAG_SECURE } else { 0 }), "无法创建机翻请求")?;
-        let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-        check(WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE,
-            (&disabled as *const u32).cast(), 4), "无法限制机翻请求")?;
-        check(send_if_current(Some(permit), cancel, || WinHttpSendRequest(request.0, headers.as_ptr(),
-            (headers.len() - 1) as u32, body.as_ptr().cast(), body.len() as u32,
-            body.len() as u32, 0)).ok_or("本次翻译已取消。")?, "机翻请求发送失败")?;
-        check(WinHttpReceiveResponse(request.0, null_mut()), "未收到机翻响应")?;
+        let session = make(
+            WinHttpOpen(agent.as_ptr(), access, null(), null(), 0),
+            "无法初始化在线机翻",
+        )?;
+        check(
+            WinHttpSetTimeouts(session.0, 4000, 4000, 6000, 8000),
+            "无法设置机翻超时",
+        )?;
+        let connection = make(
+            WinHttpConnect(
+                session.0,
+                host.as_ptr(),
+                url.port_or_known_default().ok_or("在线机翻端口无效。")?,
+                0,
+            ),
+            "无法连接机翻服务",
+        )?;
+        let request = make(
+            WinHttpOpenRequest(
+                connection.0,
+                method.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                if https { WINHTTP_FLAG_SECURE } else { 0 },
+            ),
+            "无法创建机翻请求",
+        )?;
+        let disabled =
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        check(
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disabled as *const u32).cast(),
+                4,
+            ),
+            "无法限制机翻请求",
+        )?;
+        check(
+            send_if_current(Some(permit), cancel, || {
+                WinHttpSendRequest(
+                    request.0,
+                    headers.as_ptr(),
+                    (headers.len() - 1) as u32,
+                    body.as_ptr().cast(),
+                    body.len() as u32,
+                    body.len() as u32,
+                    0,
+                )
+            })
+            .ok_or("本次翻译已取消。")?,
+            "机翻请求发送失败",
+        )?;
+        check(
+            WinHttpReceiveResponse(request.0, null_mut()),
+            "未收到机翻响应",
+        )?;
         let (mut status, mut size) = (0u32, 4u32);
-        check(WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(), (&mut status as *mut u32).cast(), &mut size, null_mut()), "无法读取机翻响应状态")?;
+        check(
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ),
+            "无法读取机翻响应状态",
+        )?;
         if status != 200 {
             return Err(format!("微软 Translator 返回 HTTP {status}。"));
         }
         let mut bytes = Vec::new();
-        Response(&request, cancel).take(MAX_REPLY + 1).read_to_end(&mut bytes)
+        Response(&request, cancel)
+            .take(MAX_REPLY + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| "未能读取完整机翻响应。")?;
-        if bytes.len() as u64 > MAX_REPLY { return Err("机翻响应过大。".into()); }
+        if bytes.len() as u64 > MAX_REPLY {
+            return Err("机翻响应过大。".into());
+        }
         Ok(bytes)
     }
 }
@@ -181,24 +259,45 @@ pub(crate) struct VisionReply {
 
 /// The one-shot body was bound to the exact current/disk connection at approval.
 pub(crate) fn ask_vision_scoped(
-    scope: &Path, prepared: PreparedVision, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
+    scope: &Path,
+    prepared: PreparedVision,
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<VisionReply> {
-    if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
+    if cancel.load(Ordering::Acquire) {
+        return Err("本次发送已取消。".into());
+    }
     let saved_key = credentials::read(&credentials::target(scope, prepared.provider())?)?;
     ask_vision_inner(prepared, saved_key, cancel, on_delta)
 }
 
 fn ask_vision_inner(
-    prepared: PreparedVision, saved_key: Option<String>, cancel: &AtomicBool, on_delta: impl FnMut(&str) -> Res<()>,
+    prepared: PreparedVision,
+    saved_key: Option<String>,
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<VisionReply> {
-    if cancel.load(Ordering::Acquire) { return Err("本次发送已取消。".into()); }
+    if cancel.load(Ordering::Acquire) {
+        return Err("本次发送已取消。".into());
+    }
     let (provider, body) = prepared.into_wire()?;
     let url = provider.endpoint()?;
-    let mut reply = ask_wire(&provider, saved_key, url, body, cancel, DispatchPolicy::Vision, on_delta)?;
+    let mut reply = ask_wire(
+        &provider,
+        saved_key,
+        url,
+        body,
+        cancel,
+        DispatchPolicy::Vision,
+        on_delta,
+    )?;
     let positive_terminal = reply.complete_for_history;
     // Detached one-shot media must not become an ordinary chat transcript.
     reply.complete_for_history = false;
-    Ok(VisionReply { reply, positive_terminal })
+    Ok(VisionReply {
+        reply,
+        positive_terminal,
+    })
 }
 
 fn resolve_token(
@@ -225,23 +324,46 @@ fn ask_inner(
     let url = provider.endpoint()?;
     let body = serde_json::to_vec(
         &serde_json::json!({"model":provider.model,"stream":true,"messages":turns}),
-    ).map_err(|e| e.to_string())?;
-    ask_wire(provider, saved_key, url, body, cancel, DispatchPolicy::Text { auto, require_remote_key }, on_delta)
+    )
+    .map_err(|e| e.to_string())?;
+    ask_wire(
+        provider,
+        saved_key,
+        url,
+        body,
+        cancel,
+        DispatchPolicy::Text {
+            auto,
+            require_remote_key,
+        },
+        on_delta,
+    )
 }
 
 enum DispatchPolicy<'a> {
-    Text { auto: Option<&'a TranslationPermit>, require_remote_key: bool },
+    Text {
+        auto: Option<&'a TranslationPermit>,
+        require_remote_key: bool,
+    },
     Vision,
 }
 
 // Native HTTP is private to the module: no out-of-module caller can supply
 // arbitrary JSON/media or reuse the typed vision preparation as a text turn.
 fn ask_wire(
-    provider: &Provider, saved_key: Option<String>, url: url::Url, body: Vec<u8>,
-    cancel: &AtomicBool, policy: DispatchPolicy<'_>, on_delta: impl FnMut(&str) -> Res<()>,
+    provider: &Provider,
+    saved_key: Option<String>,
+    url: url::Url,
+    body: Vec<u8>,
+    cancel: &AtomicBool,
+    policy: DispatchPolicy<'_>,
+    on_delta: impl FnMut(&str) -> Res<()>,
 ) -> Res<core::Reply> {
     let (auto, require_remote_key, vision) = match policy {
-        DispatchPolicy::Text { auto, require_remote_key } => (auto, require_remote_key, false),
+        DispatchPolicy::Text {
+            auto,
+            require_remote_key,
+        } => (auto, require_remote_key, false),
         DispatchPolicy::Vision => (None, true, true),
     };
     let host = match url.host().unwrap() {
@@ -265,8 +387,12 @@ fn ask_wire(
         std::env::var(var).map_err(|_| format!("未找到密钥环境变量 {var}。"))
     })?;
     if require_remote_key && !provider.is_local() && token.is_none() {
-        return Err((if vision { "发送图片前，请先为当前模型连接配置 API 密钥。" }
-            else { "发送选区前，请先为当前模型连接配置 API 密钥。" }).into());
+        return Err((if vision {
+            "发送图片前，请先为当前模型连接配置 API 密钥。"
+        } else {
+            "发送选区前，请先为当前模型连接配置 API 密钥。"
+        })
+        .into());
     }
     if let Some(token) = token {
         let token = token.trim();
@@ -312,8 +438,13 @@ fn ask_wire(
             ),
             "无法创建请求",
         )?;
-        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS
-            | (if vision { WINHTTP_DISABLE_AUTHENTICATION } else { 0 });
+        let disable = WINHTTP_DISABLE_COOKIES
+            | WINHTTP_DISABLE_REDIRECTS
+            | (if vision {
+                WINHTTP_DISABLE_AUTHENTICATION
+            } else {
+                0
+            });
         check(
             WinHttpSetOption(
                 req.0,
@@ -336,7 +467,8 @@ fn ask_wire(
                     body.len() as u32,
                     0,
                 )
-            }).ok_or("本次发送已取消。")?,
+            })
+            .ok_or("本次发送已取消。")?,
             "模型请求发送失败",
         )?;
         check(
@@ -359,12 +491,22 @@ fn ask_wire(
                 let name = wide("Retry-After");
                 let mut value = [0u16; 32];
                 let mut length = std::mem::size_of_val(&value) as u32;
-                if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_CUSTOM, name.as_ptr(),
-                    value.as_mut_ptr().cast(), &mut length, null_mut()) != 0
+                if WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_CUSTOM,
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut length,
+                    null_mut(),
+                ) != 0
                 {
                     value.get(..(length / 2) as usize).and_then(retry_seconds)
-                } else { None }
-            } else { None };
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             return Err(http_failure(status, wait_seconds));
         }
         let mut content_type = [0u16; 512];
@@ -385,7 +527,9 @@ fn ask_wire(
 }
 
 pub(crate) fn fetch_model_catalog(
-    url: &url::Url, token: Option<&str>, cancel: &AtomicBool,
+    url: &url::Url,
+    token: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Res<core::ModelCatalog> {
     const CONNECTION: &str = "未能读取模型列表。请检查连接，或手动填写模型名。";
     let deadline = Instant::now() + Duration::from_secs(7);
@@ -418,44 +562,75 @@ pub(crate) fn fetch_model_catalog(
     } else {
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
     };
-    let connected = |ok| if ok { Ok(()) } else { Err(CONNECTION.to_owned()) };
+    let connected = |ok| {
+        if ok {
+            Ok(())
+        } else {
+            Err(CONNECTION.to_owned())
+        }
+    };
     unsafe {
         let session = Handle(WinHttpOpen(agent.as_ptr(), access, null(), null(), 0));
         connected(!session.0.is_null())?;
         connected(WinHttpSetTimeouts(session.0, 2000, 2000, 2000, 1500) != 0)?;
         let conn = Handle(WinHttpConnect(
-            session.0, host.as_ptr(), url.port_or_known_default().ok_or(CONNECTION)?, 0,
+            session.0,
+            host.as_ptr(),
+            url.port_or_known_default().ok_or(CONNECTION)?,
+            0,
         ));
         connected(!conn.0.is_null())?;
         let request = Handle(WinHttpOpenRequest(
-            conn.0, method.as_ptr(), path.as_ptr(), null(), null(), null(),
-            if url.scheme() == "https" { WINHTTP_FLAG_SECURE } else { 0 },
+            conn.0,
+            method.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            if url.scheme() == "https" {
+                WINHTTP_FLAG_SECURE
+            } else {
+                0
+            },
         ));
         connected(!request.0.is_null())?;
-        let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        let disable =
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
         // Cap the whole header wait in addition to the per-receive timeout.
         let header_ms = 2000u32;
         for (option, value) in [
             (WINHTTP_OPTION_DISABLE_FEATURE, disable),
             (WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, header_ms),
         ] {
-            connected(WinHttpSetOption(
-                request.0, option, (&value as *const u32).cast(), 4,
-            ) != 0)?;
+            connected(WinHttpSetOption(request.0, option, (&value as *const u32).cast(), 4) != 0)?;
         }
         current()?;
-        connected(WinHttpSendRequest(
-            request.0, headers.as_ptr(), (headers.len() - 1) as u32, null(), 0, 0, 0,
-        ) != 0)?;
+        connected(
+            WinHttpSendRequest(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                null(),
+                0,
+                0,
+                0,
+            ) != 0,
+        )?;
         current()?;
         connected(WinHttpReceiveResponse(request.0, null_mut()) != 0)?;
         current()?;
         let mut status = 0u32;
         let mut size = 4;
-        connected(WinHttpQueryHeaders(
-            request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(), (&mut status as *mut u32).cast(), &mut size, null_mut(),
-        ) != 0)?;
+        connected(
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ) != 0,
+        )?;
         if status != 200 {
             let reason = match status {
                 401 | 403 => "模型列表未授权，请检查 API 密钥和权限。",
@@ -471,9 +646,13 @@ pub(crate) fn fetch_model_catalog(
         loop {
             current()?;
             let remaining = (core::MAX_CATALOG_BODY + 1 - body.len()).min(chunk.len());
-            let n = reader.read(&mut chunk[..remaining]).map_err(|_| CONNECTION)?;
+            let n = reader
+                .read(&mut chunk[..remaining])
+                .map_err(|_| CONNECTION)?;
             current()?;
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             if body.len() + n > core::MAX_CATALOG_BODY {
                 return Err("模型列表过大。请手动填写模型名。".into());
             }
@@ -505,15 +684,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(inherited_key.as_deref(), Some("inherited"));
-        assert!(resolve_token(None, None, |_| unreachable!()).unwrap().is_none());
+        assert!(resolve_token(None, None, |_| unreachable!())
+            .unwrap()
+            .is_none());
     }
 
     fn fixture_reader(socket: TcpStream, timeout: Duration) -> BufReader<TcpStream> {
         // Winsock accepts streams in the listener's nonblocking mode. Keep
         // listener.accept() bounded, but let the connected stream wait for I/O.
-        socket.set_nonblocking(false).expect("loopback stream: restore blocking mode");
-        socket.set_read_timeout(Some(timeout)).expect("loopback stream: set read timeout");
-        socket.set_write_timeout(Some(timeout)).expect("loopback stream: set write timeout");
+        socket
+            .set_nonblocking(false)
+            .expect("loopback stream: restore blocking mode");
+        socket
+            .set_read_timeout(Some(timeout))
+            .expect("loopback stream: set read timeout");
+        socket
+            .set_write_timeout(Some(timeout))
+            .expect("loopback stream: set write timeout");
         BufReader::new(socket)
     }
 
@@ -521,15 +708,16 @@ mod tests {
     fn loopback_fixture_waits_for_silent_peer_with_a_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let _client = TcpStream::connect_timeout(
-            &listener.local_addr().unwrap(), Duration::from_secs(2),
-        ).unwrap();
+        let _client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2))
+                .unwrap();
         let accept_start = Instant::now();
         let socket = loop {
             match listener.accept() {
                 Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock
-                    && accept_start.elapsed() < Duration::from_secs(2) =>
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && accept_start.elapsed() < Duration::from_secs(2) =>
                 {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -539,15 +727,25 @@ mod tests {
         let mut reader = fixture_reader(socket, Duration::from_millis(100));
         // Leave the peer connected without writing. A nonblocking accepted
         // stream would return WouldBlock instead of Windows' receive timeout.
-        let err = reader.read_line(&mut String::new()).expect_err("silent peer must time out");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected idle receive error: {err:?}");
+        let err = reader
+            .read_line(&mut String::new())
+            .expect_err("silent peer must time out");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "unexpected idle receive error: {err:?}"
+        );
     }
 
     fn local_sse(body: &'static str) -> (Res<String>, String) {
         local_reply(200, None, body)
     }
 
-    fn local_reply(status: u32, retry_after: Option<&'static str>, body: &'static str) -> (Res<String>, String) {
+    fn local_reply(
+        status: u32,
+        retry_after: Option<&'static str>,
+        body: &'static str,
+    ) -> (Res<String>, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let provider = Provider {
             id: "test".into(),
@@ -575,7 +773,9 @@ mod tests {
             };
             let mut reader = fixture_reader(socket, Duration::from_secs(4));
             let mut line = String::new();
-            reader.read_line(&mut line).expect("loopback SSE request line");
+            reader
+                .read_line(&mut line)
+                .expect("loopback SSE request line");
             assert!(line.starts_with("POST /v1/chat/completions "));
             let mut length = 0;
             let mut authorized = false;
@@ -599,7 +799,8 @@ mod tests {
             reader.read_exact(&mut b).unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&b).unwrap();
             assert_eq!(payload["messages"][0]["content"], "你好");
-            let extra = retry_after.map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
+            let extra =
+                retry_after.map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
             write!(reader.get_mut(), "HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", body.len()).unwrap();
             listener
         });
@@ -611,11 +812,16 @@ mod tests {
             &AtomicBool::new(false),
             None,
             false,
-            |part| { visible.push_str(part); Ok(()) },
+            |part| {
+                visible.push_str(part);
+                Ok(())
+            },
         );
         let listener = thread.join().unwrap();
-        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-            "a single user request must not open a second connection");
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "a single user request must not open a second connection"
+        );
         (answer.map(|reply| reply.text), visible)
     }
 
@@ -649,40 +855,90 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let mut config = fixture_profile(&format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()));
+        let mut config = fixture_profile(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ));
         // Independent literal oracle, not the production fixed-question constant.
         let (question, system) = if panel_direct {
-            ("请按预设指令处理这张图片。", "合成图片预设 🦊\r\n只核对图像。  ")
+            (
+                "请按预设指令处理这张图片。",
+                "合成图片预设 🦊\r\n只核对图像。  ",
+            )
         } else {
-            ("  >图像不是关键字 你好🦊\r\n\t保持尾空格  ", "看图，不要改写。\r\n ")
+            (
+                "  >图像不是关键字 你好🦊\r\n\t保持尾空格  ",
+                "看图，不要改写。\r\n ",
+            )
         };
         config.presets[0].system_prompt = system.into();
         config.presets[0].text_dispatch = Some(TextDispatch {
-            mode: if panel_direct { TextDispatchMode::Direct } else { TextDispatchMode::Compose },
-            home: false, super_panel: false, question_image: !panel_direct,
-            super_panel_file_body: false, super_panel_file_direct: false, super_panel_png: false,
-            super_panel_png_direct: panel_direct, super_panel_jpeg: false, super_panel_jpeg_direct: false, super_panel_jpeg_downsample: false,
+            mode: if panel_direct {
+                TextDispatchMode::Direct
+            } else {
+                TextDispatchMode::Compose
+            },
+            home: false,
+            super_panel: false,
+            question_image: !panel_direct,
+            super_panel_file_body: false,
+            super_panel_file_direct: false,
+            super_panel_png: false,
+            super_panel_png_direct: panel_direct,
+            super_panel_jpeg: false,
+            super_panel_jpeg_direct: false,
+            super_panel_jpeg_downsample: false,
         });
         let preset = config.presets[0].clone();
-        let target = (if panel_direct { config.super_panel_direct_png_target(&preset) }
-            else { config.question_image_target(&preset) }).unwrap();
+        let target = (if panel_direct {
+            config.super_panel_direct_png_target(&preset)
+        } else {
+            config.question_image_target(&preset)
+        })
+        .unwrap();
         let mut next_doc = 0;
         let mut prepare = |image| {
             let id = DocumentId::allocate(&mut next_doc).unwrap();
             let image = std::sync::Arc::new(image);
             if panel_direct {
-                let doc = Document::from_direct_panel_png(id, preset.clone(), target.clone(), image).unwrap();
-                assert!(doc.direct_file_waiting() && doc.pending().is_none() && doc.vision_local_basename().is_none());
-                return doc.prepare_confirmed_direct_image(doc.stamp(), &config, &config).unwrap().request;
+                let doc =
+                    Document::from_direct_panel_png(id, preset.clone(), target.clone(), image)
+                        .unwrap();
+                assert!(
+                    doc.direct_file_waiting()
+                        && doc.pending().is_none()
+                        && doc.vision_local_basename().is_none()
+                );
+                return doc
+                    .prepare_confirmed_direct_image(doc.stamp(), &config, &config)
+                    .unwrap()
+                    .request;
             }
-            let mut doc = Document::from_home_vision(id, question.into(), preset.clone(), target.clone(), image).unwrap();
+            let mut doc = Document::from_home_vision(
+                id,
+                question.into(),
+                preset.clone(),
+                target.clone(),
+                image,
+            )
+            .unwrap();
             assert_eq!(doc.initial_question(), question);
             assert!(!doc.change_preview(true) && !doc.can_copy_context() && !doc.can_replace());
-            assert!(doc.prepare_vision_send(doc.stamp(), question, &config, &config, true).is_err());
-            doc.prepare_vision_send(doc.stamp(), question, &config, &config, false).unwrap().request
+            assert!(doc
+                .prepare_vision_send(doc.stamp(), question, &config, &config, true)
+                .is_err());
+            doc.prepare_vision_send(doc.stamp(), question, &config, &config, false)
+                .unwrap()
+                .request
         };
         let cancelled_image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
-        assert!(ask_vision_inner(prepare(cancelled_image), None, &AtomicBool::new(true), |_| Ok(())).is_err());
+        assert!(ask_vision_inner(
+            prepare(cancelled_image),
+            None,
+            &AtomicBool::new(true),
+            |_| Ok(())
+        )
+        .is_err());
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         let image = normalize_png(PNG_FIXTURE.to_vec()).unwrap();
         let original = image.fixture_bytes().to_vec(); // exact compressed object that will move into the request
@@ -697,8 +953,12 @@ mod tests {
             let socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(8) => thread::sleep(Duration::from_millis(20)),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(20))
+                    }
                     Err(error) => panic!("vision fixture accept: {error}"),
                 }
             };
@@ -710,18 +970,24 @@ mod tests {
             loop {
                 line.clear();
                 let count = reader.read_line(&mut line).unwrap();
-                if count == 0 || line == "\r\n" { break; }
+                if count == 0 || line == "\r\n" {
+                    break;
+                }
                 if let Some((name, value)) = line.split_once(':') {
                     assert!(!name.eq_ignore_ascii_case("authorization"));
                     assert!(!name.eq_ignore_ascii_case("cookie"));
-                    if name.eq_ignore_ascii_case("content-length") { n = value.trim().parse::<usize>().unwrap(); }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        n = value.trim().parse::<usize>().unwrap();
+                    }
                 }
             }
             assert!((1..4096).contains(&n));
             let mut data = vec![0u8; n];
             reader.read_exact(&mut data).unwrap();
             let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
-            let url = body["messages"][1]["content"][1]["image_url"]["url"].as_str().unwrap();
+            let url = body["messages"][1]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap();
             let encoded = url.strip_prefix("data:image/png;base64,").unwrap();
             // Independent little fixture decoder (streaming bits, not the
             // serializer's three-byte encoder); check the exact owned bytes.
@@ -731,27 +997,43 @@ mod tests {
             for byte in encoded.bytes().take_while(|&b| b != b'=') {
                 acc = (acc << 6) | alphabet.iter().position(|&c| c == byte).unwrap() as u16;
                 bits += 6;
-                if bits >= 8 { bits -= 8; decoded.push((acc >> bits) as u8); }
+                if bits >= 8 {
+                    bits -= 8;
+                    decoded.push((acc >> bits) as u8);
+                }
             }
             assert_eq!(decoded, original);
-            assert_eq!(body, serde_json::json!({"model":"ordinary-fixture-name","stream":true,"messages":[
-                {"role":"system","content":system},
-                {"role":"user","content":[
-                    {"type":"text","text":question},
-                    {"type":"image_url","image_url":{"url":url}}
-                ]}
-            ]}));
+            assert_eq!(
+                body,
+                serde_json::json!({"model":"ordinary-fixture-name","stream":true,"messages":[
+                    {"role":"system","content":system},
+                    {"role":"user","content":[
+                        {"type":"text","text":question},
+                        {"type":"image_url","image_url":{"url":url}}
+                    ]}
+                ]})
+            );
             let event = serde_json::json!({"choices":[{"delta":{"content":"图像回答"},"finish_reason":finish_reason}]});
-            let done = if finish_reason.as_deref() == Some("stop") { "data: [DONE]\n\n" } else { "" };
+            let done = if finish_reason.as_deref() == Some("stop") {
+                "data: [DONE]\n\n"
+            } else {
+                ""
+            };
             let reply = format!("data: {event}\n\n{done}");
             write!(reader.get_mut(), "HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             listener
         });
         let mut ink = String::new();
-        let result = ask_vision_inner(prepared, None, &AtomicBool::new(false), |part| { ink.push_str(part); Ok(()) });
+        let result = ask_vision_inner(prepared, None, &AtomicBool::new(false), |part| {
+            ink.push_str(part);
+            Ok(())
+        });
         let listener = server.join().unwrap();
         if let Some(expected) = expected {
-            let VisionReply { reply, positive_terminal } = result.unwrap();
+            let VisionReply {
+                reply,
+                positive_terminal,
+            } = result.unwrap();
             assert_eq!(positive_terminal, expected);
             assert_eq!(reply.text, "图像回答");
             assert_eq!(ink, reply.text);
@@ -775,7 +1057,10 @@ mod tests {
         ] {
             let (reply, visible) = local_reply(status, retry_after, "untrusted server body");
             let error = reply.unwrap_err();
-            assert!(error.contains(&format!("HTTP {status}")) && error.contains(hint), "{error}");
+            assert!(
+                error.contains(&format!("HTTP {status}")) && error.contains(hint),
+                "{error}"
+            );
             assert_eq!(error.contains("17 秒"), delay, "{error}");
             assert!(!error.contains("99999") && !error.contains("untrusted server body"));
             assert!(visible.is_empty());
@@ -787,8 +1072,11 @@ mod tests {
         use crate::{action_session::InputEpoch, core::Settings};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = url::Url::parse(&format!("http://{}/translate?api-version=3.0&to=zh-hans",
-            listener.local_addr().unwrap())).unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/translate?api-version=3.0&to=zh-hans",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         let settings = Settings {
             approved_azure_auto_translation_region: Some(String::new()),
             ..Settings::default()
@@ -801,8 +1089,11 @@ mod tests {
         let permit = epoch.automatic_translation(true, source, "zh-CN").unwrap();
         let stopped = AtomicBool::new(false);
         let denied = permit.clone().with_send_check(|| false);
-        assert!(post_machine_translation(&url, &headers, &body, &stopped, &denied)
-            .unwrap_err().contains("已取消"));
+        assert!(
+            post_machine_translation(&url, &headers, &body, &stopped, &denied)
+                .unwrap_err()
+                .contains("已取消")
+        );
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 
         let worker = thread::spawn(move || {
@@ -810,8 +1101,12 @@ mod tests {
             let socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                        thread::sleep(Duration::from_millis(10)),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
                     Err(error) => panic!("machine translation fixture: {error}"),
                 }
             };
@@ -824,7 +1119,9 @@ mod tests {
             loop {
                 line.clear();
                 assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" { break; }
+                if line == "\r\n" {
+                    break;
+                }
                 let (name, value) = line.split_once(':').unwrap();
                 if name.eq_ignore_ascii_case("Ocp-Apim-Subscription-Key") {
                     received_key = value.trim() == "machine-fixture-key";
@@ -832,18 +1129,27 @@ mod tests {
                 if name.eq_ignore_ascii_case("content-length") {
                     length = Some(value.trim().parse::<usize>().unwrap());
                 }
-                assert!(!name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("authorization"));
+                assert!(
+                    !name.eq_ignore_ascii_case("cookie")
+                        && !name.eq_ignore_ascii_case("authorization")
+                );
             }
             let mut received = vec![0; length.unwrap().min(1024)];
             reader.read_exact(&mut received).unwrap();
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&received).unwrap()[0]["Text"], source);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&received).unwrap()[0]["Text"],
+                source
+            );
             assert!(received_key);
             write!(reader.get_mut(),
                 "HTTP/1.1 302 Fixture\r\nLocation: /do-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             listener
         });
-        assert!(post_machine_translation(&url, &headers, &body, &stopped, &permit)
-            .unwrap_err().contains("HTTP 302"));
+        assert!(
+            post_machine_translation(&url, &headers, &body, &stopped, &permit)
+                .unwrap_err()
+                .contains("HTTP 302")
+        );
         let listener = worker.join().unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
@@ -859,15 +1165,20 @@ mod tests {
             (404, "server-fixture-private", "未提供"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = url::Url::parse(&format!("http://{}/custom/v1/models", listener.local_addr().unwrap())).unwrap();
+            let url = url::Url::parse(&format!(
+                "http://{}/custom/v1/models",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
             let worker = thread::spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let start = Instant::now();
                 let socket = loop {
                     match listener.accept() {
                         Ok((socket, _)) => break socket,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
-                            && start.elapsed() < Duration::from_secs(5) =>
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(5) =>
                         {
                             thread::sleep(Duration::from_millis(10));
                         }
@@ -876,13 +1187,17 @@ mod tests {
                 };
                 let mut reader = fixture_reader(socket, Duration::from_secs(3));
                 let mut line = String::new();
-                reader.read_line(&mut line).expect("loopback catalog request line");
+                reader
+                    .read_line(&mut line)
+                    .expect("loopback catalog request line");
                 assert!(line.starts_with("GET /custom/v1/models "));
                 let mut authorization = false;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" { break; }
+                    if line == "\r\n" {
+                        break;
+                    }
                     let (name, value) = line.split_once(':').unwrap();
                     if name.eq_ignore_ascii_case("authorization") {
                         authorization = value.trim() == "Bearer fixture-marker";
@@ -893,14 +1208,20 @@ mod tests {
                     assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
                 }
                 assert!(authorization);
-                let location = if status == 302 { "Location: /must-not-follow\r\n" } else { "" };
+                let location = if status == 302 {
+                    "Location: /must-not-follow\r\n"
+                } else {
+                    ""
+                };
                 write!(reader.get_mut(), "HTTP/1.1 {status} Fixture\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 listener
             });
             let result = fetch_model_catalog(&url, Some("fixture-marker"), &AtomicBool::new(false));
             let listener = worker.join().expect("loopback catalog fixture worker");
-            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-                "a single model catalog request must not open a second connection");
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "a single model catalog request must not open a second connection"
+            );
             let shown = match result {
                 Ok(catalog) => catalog.models.join(","),
                 Err(error) => error,
@@ -943,11 +1264,11 @@ mod tests {
             "data: {\"error\":{\"message\":\"not injected into UI\"}}\n\n",
         );
         const CLOSED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"部分回答\"}}]}\n\n";
-        for (body, expected) in [(LENGTH, "输出上限"), (ERROR, "中断"), (CLOSED, "提前关闭")] {
+        for (body, expected) in [(LENGTH, "输出上限"), (ERROR, "中断"), (CLOSED, "提前关闭")]
+        {
             let (reply, visible) = local_sse(body);
             assert!(reply.unwrap_err().contains(expected));
             assert_eq!(visible, "部分回答");
         }
     }
 }
-

@@ -1,4 +1,8 @@
-use crate::{core::{Preset, Res, TextDispatchMode}, host_input::InputKind, plugins::{self, Match, ObjectCopy, Run, SYSTEM_RESOURCE}};
+use crate::{
+    core::{Preset, Res, TextDispatchMode},
+    host_input::InputKind,
+    plugins::{self, Match, ObjectCopy, Run, SYSTEM_RESOURCE},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -17,10 +21,16 @@ pub(crate) const FILE_COPY_HISTORY: &str = "qingdock.host.file-copy";
 pub(crate) const PRESET_HISTORY: &str = "qingdock.anywhere.history";
 pub(crate) const HOME_VISION_HISTORY: &str = "qingdock.anywhere.home-vision-direct";
 
-pub(crate) fn home_vision_key<'a>(preset: &'a Preset, eligible: &std::collections::HashSet<&str>) -> Option<(&'static str, &'a str)> {
+pub(crate) fn home_vision_key<'a>(
+    preset: &'a Preset,
+    eligible: &std::collections::HashSet<&str>,
+) -> Option<(&'static str, &'a str)> {
     let id = preset.history_id.as_deref()?;
-    (preset.text_dispatch.is_some_and(|p| p.mode == TextDispatchMode::Direct && p.question_image)
-        && eligible.contains(id)).then_some((HOME_VISION_HISTORY, id))
+    (preset
+        .text_dispatch
+        .is_some_and(|p| p.mode == TextDispatchMode::Direct && p.question_image)
+        && eligible.contains(id))
+    .then_some((HOME_VISION_HISTORY, id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,24 +50,33 @@ pub(crate) struct AppHistory {
 }
 
 pub(crate) fn file_copy_action_id(hit: &Match) -> Option<&'static str> {
-    if !hit.plugin.is_empty() || hit.input_kind != InputKind::FileList { return None; }
+    if !hit.plugin.is_empty() || hit.input_kind != InputKind::FileList {
+        return None;
+    }
     let id = match hit.run {
         Run::CopyObject(ObjectCopy::FilePaths) => plugins::COPY_FILE_PATHS,
         Run::CopyObject(ObjectCopy::FileNames) => plugins::COPY_FILE_NAMES,
-        Run::CopyObject(ObjectCopy::FileStems) if hit.surface == plugins::Surface::Selection => plugins::COPY_FILE_STEMS,
+        Run::CopyObject(ObjectCopy::FileStems) if hit.surface == plugins::Surface::Selection => {
+            plugins::COPY_FILE_STEMS
+        }
         _ => return None,
     };
     (hit.id == id).then_some(id)
 }
 
 pub(crate) fn valid_file_copy_id(id: &str) -> bool {
-    matches!(id, plugins::COPY_FILE_PATHS | plugins::COPY_FILE_NAMES | plugins::COPY_FILE_STEMS)
+    matches!(
+        id,
+        plugins::COPY_FILE_PATHS | plugins::COPY_FILE_NAMES | plugins::COPY_FILE_STEMS
+    )
 }
 
 // The slash cannot appear in an external package ID. Store only IDs, not
 // the surface, request, or the spelling of any member of the FileList.
 pub(crate) fn file_process_key(hit: &Match) -> Option<RegisteredId> {
-    let Run::External { plugin, action, .. } = &hit.run else { return None; };
+    let Run::External { plugin, action, .. } = &hit.run else {
+        return None;
+    };
     (hit.input_kind == InputKind::FileList && hit.plugin == *plugin)
         .then(|| (format!("{FILE_PROCESS_PREFIX}{plugin}"), action.clone()))
 }
@@ -67,9 +86,13 @@ pub(crate) fn registered_key(hit: &Match) -> Option<(&str, &str)> {
     match &hit.run {
         Run::System => Some(("", SYSTEM_RESOURCE)),
         Run::External { action, .. } => Some((&hit.plugin, action)),
-        Run::Shortcut(shortcut) => shortcut.history_id.as_deref().map(|id| (crate::plugins::SHORTCUTS, id)),
-        Run::Preset(preset) | Run::TextPreset(preset) if preset.web_url.is_none() =>
-            preset.history_id.as_deref().map(|id| (PRESET_HISTORY, id)),
+        Run::Shortcut(shortcut) => shortcut
+            .history_id
+            .as_deref()
+            .map(|id| (crate::plugins::SHORTCUTS, id)),
+        Run::Preset(preset) | Run::TextPreset(preset) if preset.web_url.is_none() => {
+            preset.history_id.as_deref().map(|id| (PRESET_HISTORY, id))
+        }
         _ => None,
     }
 }
@@ -103,20 +126,37 @@ impl AppHistory {
             return None;
         }
         let mut history: Self = serde_json::from_slice(&data).ok()?;
-        for list in [&mut history.recent, &mut history.launcher, &mut history.panel] {
+        for list in [
+            &mut history.recent,
+            &mut history.launcher,
+            &mut history.panel,
+        ] {
             list.truncate(APP_LIMIT);
         }
         history.used.retain(|target| match target {
-            UsedTarget::Registered((plugin, action)) if plugin == FILE_COPY_HISTORY => valid_file_copy_id(action),
-            UsedTarget::Registered((group, action)) if group.starts_with(FILE_PROCESS_PREFIX) =>
-                group.strip_prefix(FILE_PROCESS_PREFIX).is_some_and(plugins::ident) && plugins::ident(action),
+            UsedTarget::Registered((plugin, action)) if plugin == FILE_COPY_HISTORY => {
+                valid_file_copy_id(action)
+            }
+            UsedTarget::Registered((group, action)) if group.starts_with(FILE_PROCESS_PREFIX) => {
+                group
+                    .strip_prefix(FILE_PROCESS_PREFIX)
+                    .is_some_and(plugins::ident)
+                    && plugins::ident(action)
+            }
             UsedTarget::App(path) => history.recent.contains(path),
-            UsedTarget::Registered((plugin, action)) if plugin == crate::plugins::SHORTCUTS || plugin == PRESET_HISTORY || plugin == HOME_VISION_HISTORY => {
+            UsedTarget::Registered((plugin, action))
+                if plugin == crate::plugins::SHORTCUTS
+                    || plugin == PRESET_HISTORY
+                    || plugin == HOME_VISION_HISTORY =>
+            {
                 crate::core::valid_shortcut_history_id(action)
             }
             UsedTarget::Registered((plugin, action)) => {
                 (plugin.is_empty() && action == SYSTEM_RESOURCE)
-                    || (!plugin.is_empty() && plugin.len() <= 80 && !action.is_empty() && action.len() <= 80)
+                    || (!plugin.is_empty()
+                        && plugin.len() <= 80
+                        && !action.is_empty()
+                        && action.len() <= 80)
             }
         });
         history.used.truncate(USE_LIMIT);
@@ -136,7 +176,8 @@ impl AppHistory {
         self.recent.insert(0, path.to_path_buf());
         if self.recent.len() > APP_LIMIT {
             if let Some(old) = self.recent.pop() {
-                self.used.retain(|target| !matches!(target, UsedTarget::App(path) if path == &old));
+                self.used
+                    .retain(|target| !matches!(target, UsedTarget::App(path) if path == &old));
             }
         }
         self.note_use(UsedTarget::App(path.to_path_buf()));
@@ -144,11 +185,14 @@ impl AppHistory {
 
     pub(crate) fn forget_app(&mut self, path: &Path) {
         self.recent.retain(|old| old != path);
-        self.used.retain(|target| !matches!(target, UsedTarget::App(old) if old == path));
+        self.used
+            .retain(|target| !matches!(target, UsedTarget::App(old) if old == path));
     }
 
     pub(crate) fn complete_action(&mut self, id: Option<RegisteredId>, succeeded: bool) -> bool {
-        let Some(id) = id.filter(|_| succeeded) else { return false; };
+        let Some(id) = id.filter(|_| succeeded) else {
+            return false;
+        };
         self.note_use(UsedTarget::Registered(id));
         true
     }
@@ -168,7 +212,9 @@ impl AppHistory {
         }
         for (index, target) in self.used.iter().enumerate().rev() {
             match target {
-                UsedTarget::App(path) => { apps.insert(path, index); }
+                UsedTarget::App(path) => {
+                    apps.insert(path, index);
+                }
                 UsedTarget::Registered((plugin, action)) => {
                     actions.insert((plugin.as_str(), action.as_str()), index);
                 }
@@ -201,12 +247,29 @@ mod tests {
         let history = AppHistory::read(raw.as_slice()).unwrap();
         let order = history.order();
         assert_eq!(order.action((crate::plugins::SHORTCUTS, "sys")), None);
-        assert_eq!(order.action((crate::plugins::SHORTCUTS, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), None);
-        assert_eq!(order.action((crate::plugins::SHORTCUTS, "11111111111111111111111111111111")), Some(0));
+        assert_eq!(
+            order.action((
+                crate::plugins::SHORTCUTS,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            )),
+            None
+        );
+        assert_eq!(
+            order.action((
+                crate::plugins::SHORTCUTS,
+                "11111111111111111111111111111111"
+            )),
+            Some(0)
+        );
         assert_eq!(order.action(("example.plugin", "inspect")), Some(1));
     }
     use super::*;
-    use crate::{core::Settings, host_input::HostInput, plugins::{Registry, Surface}, search::SearchKey};
+    use crate::{
+        core::Settings,
+        host_input::HostInput,
+        plugins::{Registry, Surface},
+        search::SearchKey,
+    };
 
     fn id(plugin: &str, action: &str) -> RegisteredId {
         (plugin.into(), action.into())
@@ -214,7 +277,11 @@ mod tests {
 
     #[test]
     fn filter_then_order_apps_and_actions_in_one_sequence() {
-        let settings = Settings { presets: vec![], shortcuts: vec![], ..Default::default() };
+        let settings = Settings {
+            presets: vec![],
+            shortcuts: vec![],
+            ..Default::default()
+        };
         let root = Path::new("never-index-launcher-history-fixture");
         let registry = Registry::load(&settings, root, root);
         let system = id("", SYSTEM_RESOURCE);
@@ -226,29 +293,52 @@ mod tests {
 
         let input = HostInput::text("sys").unwrap();
         let order = history.order();
-        let mut rows: Vec<_> = registry.query_input(Surface::Launcher, &input, false)
-            .into_iter().map(|hit| {
+        let mut rows: Vec<_> = registry
+            .query_input(Surface::Launcher, &input, false)
+            .into_iter()
+            .map(|hit| {
                 let rank = registered_key(&hit).and_then(|key| order.action(key));
                 (sort_key(rank, hit.score), hit.id)
-            }).collect();
+            })
+            .collect();
         for (label, pin) in [
-            ("sys", 0), ("sys helper", 0), ("older install sys", 0), ("unmatched", 0),
-            ("sys pinned", 4), ("sys first", 0), ("sys second", 0),
+            ("sys", 0),
+            ("sys helper", 0),
+            ("older install sys", 0),
+            ("unmatched", 0),
+            ("sys pinned", 4),
+            ("sys first", 0),
+            ("sys second", 0),
         ] {
             let score = SearchKey::new(label).rank("sys");
             if score >= 0 {
-                rows.push((sort_key(order.app(Path::new(label)), score + pin), label.into()));
+                rows.push((
+                    sort_key(order.app(Path::new(label)), score + pin),
+                    label.into(),
+                ));
             }
         }
         rows.sort_by_key(|row| row.0);
-        assert_eq!(rows.into_iter().map(|row| row.1).collect::<Vec<_>>(), [
-            "older install sys", SYSTEM_RESOURCE, "sys helper", "sys", "sys pinned", "sys first", "sys second",
-        ]);
+        assert_eq!(
+            rows.into_iter().map(|row| row.1).collect::<Vec<_>>(),
+            [
+                "older install sys",
+                SYSTEM_RESOURCE,
+                "sys helper",
+                "sys",
+                "sys pinned",
+                "sys first",
+                "sys second",
+            ]
+        );
     }
 
     #[test]
     fn format_preserves_legacy_pins_and_app_order_across_reload() {
-        let mut history = AppHistory::read(br#"{"recent":["latest","older"],"launcher":["pinned"],"panel":["panel"]}"#.as_slice()).unwrap();
+        let mut history = AppHistory::read(
+            br#"{"recent":["latest","older"],"launcher":["pinned"],"panel":["panel"]}"#.as_slice(),
+        )
+        .unwrap();
         assert!(history.order().app(Path::new("latest")) < history.order().app(Path::new("older")));
         history.complete_action(Some(id("core", "sys")), true);
         history.touch(Path::new("latest"));
@@ -261,7 +351,10 @@ mod tests {
         assert_eq!(order.action(("", SYSTEM_RESOURCE)), None);
         assert!(order.app(Path::new("older")) > Some(1));
         AppHistory::toggle(&mut history.panel, PathBuf::from("second-pin"));
-        assert_eq!(history.panel, [PathBuf::from("second-pin"), PathBuf::from("panel")]);
+        assert_eq!(
+            history.panel,
+            [PathBuf::from("second-pin"), PathBuf::from("panel")]
+        );
         history.forget_app(Path::new("latest"));
         assert_eq!(history.order().app(Path::new("latest")), None);
         assert_eq!(history.order().action(("core", "sys")), Some(0));
@@ -279,8 +372,12 @@ mod tests {
             }
         }
 
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("QingDock-history-{}-{nonce}", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("QingDock-history-{}-{nonce}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let root = FixtureDir(path);
         let name = "app-history.json";
@@ -305,12 +402,20 @@ mod tests {
         assert_eq!(order.action(("example.fixture", "inspect")), Some(0));
         assert_eq!(order.app(app), Some(1));
         assert_eq!(order.action(("", SYSTEM_RESOURCE)), Some(2));
-        assert!(order.app(Path::new("旧应用.lnk")).is_some_and(|rank| rank > 2));
-        assert_eq!(history.recent, [app.to_path_buf(), PathBuf::from("旧应用.lnk")]);
+        assert!(order
+            .app(Path::new("旧应用.lnk"))
+            .is_some_and(|rank| rank > 2));
+        assert_eq!(
+            history.recent,
+            [app.to_path_buf(), PathBuf::from("旧应用.lnk")]
+        );
         assert_eq!(history.launcher, [PathBuf::from("launcher-pin.lnk")]);
         assert_eq!(history.panel, [PathBuf::from("panel-pin.lnk")]);
         let mut files = fs::read_dir(&root.0).unwrap();
-        assert_eq!(files.next().unwrap().unwrap().file_name().as_os_str(), std::ffi::OsStr::new(name));
+        assert_eq!(
+            files.next().unwrap().unwrap().file_name().as_os_str(),
+            std::ffi::OsStr::new(name)
+        );
         assert!(files.next().is_none(), "save left a staging file");
     }
 
@@ -331,7 +436,10 @@ mod tests {
         let history = AppHistory::read(history.json().unwrap().as_bytes()).unwrap();
         assert_eq!(history.used.len(), USE_LIMIT);
         assert_eq!(history.recent.len(), APP_LIMIT);
-        assert_eq!(history.order().action(("example.url-inspect", "inspect")), None);
+        assert_eq!(
+            history.order().action(("example.url-inspect", "inspect")),
+            None
+        );
         assert_eq!(history.order().app(Path::new("app-0")), None);
     }
 }

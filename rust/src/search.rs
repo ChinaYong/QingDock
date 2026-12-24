@@ -103,7 +103,10 @@ impl SearchKey {
                     .flatten()
                 {
                     let input = if mode == Mode::Microsoft {
-                        query.microsoft_spelling.as_deref().unwrap_or(&query.spelling)
+                        query
+                            .microsoft_spelling
+                            .as_deref()
+                            .unwrap_or(&query.spelling)
                     } else if query.microsoft_spelling.is_some()
                         && matches!(mode, Mode::Xiaohe | Mode::Ziranma)
                     {
@@ -179,17 +182,23 @@ fn english_aliases(name: &str) -> (String, String) {
         .iter()
         .map(|word| word.as_bytes()[0].to_ascii_lowercase() as char)
         .collect::<String>();
-    let last = words.last().expect("at least two words").to_ascii_lowercase();
+    let last = words
+        .last()
+        .expect("at least two words")
+        .to_ascii_lowercase();
     let short = format!("{}{last}", &acronym[..acronym.len() - 1]);
     (acronym, short)
 }
 
 // Only use the single-line GDI advances for bounded, left-to-right labels.
 pub(crate) fn title_markable(title: &str) -> bool {
-    title.len() <= 768 && !title.chars().any(|c|
-        c.is_control() || matches!(c, '\u{0590}'..='\u{08ff}' | '\u{200e}'..='\u{200f}' |
+    title.len() <= 768
+        && !title.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{0590}'..='\u{08ff}' | '\u{200e}'..='\u{200f}' |
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fb1d}'..='\u{fefc}' |
-            '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1eeff}'))
+            '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1eeff}')
+        })
 }
 
 // Decoration only. Work on the visible title, independently of eligibility.
@@ -206,15 +215,23 @@ pub(crate) fn title_hits(title: &str, input: &str) -> Vec<std::ops::Range<usize>
         offset = end;
     }
     let needle: Vec<_> = input.chars().flat_map(char::to_lowercase).collect();
-    if let Some(i) = scalars.windows(needle.len()).position(|w|
-        w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
+    if let Some(i) = scalars
+        .windows(needle.len())
+        .position(|w| w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
     {
         return vec![scalars[i].1..scalars[i + needle.len() - 1].2];
     }
-    if !input.bytes().all(|b| b.is_ascii_alphanumeric()) { return Vec::new(); }
-    let compact: Vec<_> = scalars.iter().copied().filter(|&(ch, _, _)| ch.is_alphanumeric()).collect();
-    if let Some(found) = compact.windows(needle.len()).find(|w|
-        w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
+    if !input.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Vec::new();
+    }
+    let compact: Vec<_> = scalars
+        .iter()
+        .copied()
+        .filter(|&(ch, _, _)| ch.is_alphanumeric())
+        .collect();
+    if let Some(found) = compact
+        .windows(needle.len())
+        .find(|w| w.iter().map(|&(ch, _, _)| ch).eq(needle.iter().copied()))
     {
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
         for &(_, start, end) in found {
@@ -227,21 +244,32 @@ pub(crate) fn title_hits(title: &str, input: &str) -> Vec<std::ops::Range<usize>
         return runs;
     }
     let words = english_words(title);
-    if words.len() < 2 || !words.iter().map(|word| word.as_bytes()[0].to_ascii_lowercase() as char)
-        .take(needle.len()).eq(needle.iter().copied())
+    if words.len() < 2
+        || !words
+            .iter()
+            .map(|word| word.as_bytes()[0].to_ascii_lowercase() as char)
+            .take(needle.len())
+            .eq(needle.iter().copied())
     {
         return Vec::new();
     }
-    words.into_iter().take(needle.len()).map(|word| {
-        let at = word.as_ptr() as usize - title.as_ptr() as usize;
-        let start = title[..at].encode_utf16().count();
-        start..start + 1
-    }).collect()
+    words
+        .into_iter()
+        .take(needle.len())
+        .map(|word| {
+            let at = word.as_ptr() as usize - title.as_ptr() as usize;
+            let start = title[..at].encode_utf16().count();
+            start..start + 1
+        })
+        .collect()
 }
 
 #[test]
 fn title_hit_offsets_cover_only_visible_evidence() {
-    assert_eq!(title_hits("Visual Studio Code", "VSC"), [0..1, 7..8, 14..15]);
+    assert_eq!(
+        title_hits("Visual Studio Code", "VSC"),
+        [0..1, 7..8, 14..15]
+    );
     assert_eq!(title_hits("用 VS Code 打开", "vsc"), [2..4, 5..6]);
     assert_eq!(title_hits("🦊中文 Test", "中文"), [2..4]);
     assert_eq!(title_hits("🦊中文 Test", "🦊"), [0..2]);
@@ -362,15 +390,17 @@ impl Spelling {
                 let mut choices: Vec<Syllable> = Vec::new();
                 for reading in readings {
                     let candidate = Syllable::new(reading.plain());
-                    if !candidate.full.is_empty() && !choices.iter().any(|p| p.full == candidate.full) {
+                    if !candidate.full.is_empty()
+                        && !choices.iter().any(|p| p.full == candidate.full)
+                    {
                         choices.push(candidate);
                     }
                 }
                 if !choices.is_empty() {
                     has_han = true;
                     for mode in MODES {
-                        alternate[mode as usize] |= choices.len() > 1
-                            || choices.iter().any(|p| p.has_alternates(mode));
+                        alternate[mode as usize] |=
+                            choices.len() > 1 || choices.iter().any(|p| p.has_alternates(mode));
                     }
                     tokens.push(Token::Han(choices.into_boxed_slice()));
                     continue;
@@ -545,31 +575,97 @@ fn final_key(tail: &str, mode: Mode) -> Option<u8> {
         "v" if microsoft => b'y',
         "a" | "e" | "i" | "o" | "u" | "v" => tail.as_bytes()[0],
         "iu" => b'q',
-        "ei" => if xiaohe { b'w' } else { b'z' },
+        "ei" => {
+            if xiaohe {
+                b'w'
+            } else {
+                b'z'
+            }
+        }
         "uan" => b'r',
         "van" if !xiaohe => b'r',
         "er" if microsoft => b'r',
         "ue" | "ve" => b't',
-        "un" => if xiaohe { b'y' } else { b'p' },
+        "un" => {
+            if xiaohe {
+                b'y'
+            } else {
+                b'p'
+            }
+        }
         "vn" if !xiaohe => b'p',
         "uo" => b'o',
-        "ie" => if xiaohe { b'p' } else { b'x' },
+        "ie" => {
+            if xiaohe {
+                b'p'
+            } else {
+                b'x'
+            }
+        }
         "ong" | "iong" => b's',
         "ing" if microsoft => b';',
-        "ing" | "uai" => if xiaohe { b'k' } else { b'y' },
-        "ai" => if xiaohe { b'd' } else { b'l' },
+        "ing" | "uai" => {
+            if xiaohe {
+                b'k'
+            } else {
+                b'y'
+            }
+        }
+        "ai" => {
+            if xiaohe {
+                b'd'
+            } else {
+                b'l'
+            }
+        }
         "en" => b'f',
         "eng" => b'g',
-        "iang" | "uang" => if xiaohe { b'l' } else { b'd' },
+        "iang" | "uang" => {
+            if xiaohe {
+                b'l'
+            } else {
+                b'd'
+            }
+        }
         "ang" => b'h',
         "ian" => b'm',
         "an" => b'j',
-        "ou" => if xiaohe { b'z' } else { b'b' },
-        "ia" | "ua" => if xiaohe { b'x' } else { b'w' },
-        "iao" => if xiaohe { b'n' } else { b'c' },
-        "ao" => if xiaohe { b'c' } else { b'k' },
+        "ou" => {
+            if xiaohe {
+                b'z'
+            } else {
+                b'b'
+            }
+        }
+        "ia" | "ua" => {
+            if xiaohe {
+                b'x'
+            } else {
+                b'w'
+            }
+        }
+        "iao" => {
+            if xiaohe {
+                b'n'
+            } else {
+                b'c'
+            }
+        }
+        "ao" => {
+            if xiaohe {
+                b'c'
+            } else {
+                b'k'
+            }
+        }
         "ui" => b'v',
-        "in" => if xiaohe { b'b' } else { b'n' },
+        "in" => {
+            if xiaohe {
+                b'b'
+            } else {
+                b'n'
+            }
+        }
         _ => return None,
     })
 }
@@ -632,7 +728,11 @@ mod tests {
             ("er", *b"er"),
             ("en", *b"en"),
         ] {
-            assert_eq!(double_pinyin(pinyin, Mode::Xiaohe)[0], Some(expected), "{pinyin}");
+            assert_eq!(
+                double_pinyin(pinyin, Mode::Xiaohe)[0],
+                Some(expected),
+                "{pinyin}"
+            );
         }
         assert_eq!(double_pinyin("ng", Mode::Xiaohe), [Some(*b"ng"), None]);
     }
@@ -640,7 +740,12 @@ mod tests {
     #[test]
     fn reusable_query_matches_the_simple_api() {
         let query = SearchQuery::new("vsc");
-        for name in ["Visual Studio Code", "Video Setup Controller", "微信", "VSC"] {
+        for name in [
+            "Visual Studio Code",
+            "Video Setup Controller",
+            "微信",
+            "VSC",
+        ] {
             let key = SearchKey::new(name);
             assert_eq!(key.rank_query(&query), key.rank("vsc"));
         }
@@ -702,7 +807,11 @@ mod tests {
             ("jie", *b"jx"),
             ("xin", *b"xn"),
         ] {
-            assert_eq!(double_pinyin(pinyin, Mode::Ziranma)[0], Some(expected), "{pinyin}");
+            assert_eq!(
+                double_pinyin(pinyin, Mode::Ziranma)[0],
+                Some(expected),
+                "{pinyin}"
+            );
         }
     }
 
@@ -711,11 +820,16 @@ mod tests {
         use ShuangpinScheme::*;
         assert_eq!(ShuangpinScheme::default(), Xiaohe);
         for (scheme, json) in [
-            (Off, "\"Off\""), (Xiaohe, "\"Xiaohe\""),
-            (Microsoft, "\"Microsoft\""), (Ziranma, "\"Ziranma\""),
+            (Off, "\"Off\""),
+            (Xiaohe, "\"Xiaohe\""),
+            (Microsoft, "\"Microsoft\""),
+            (Ziranma, "\"Ziranma\""),
         ] {
             assert_eq!(serde_json::to_string(&scheme).unwrap(), json);
-            assert_eq!(serde_json::from_str::<ShuangpinScheme>(json).unwrap(), scheme);
+            assert_eq!(
+                serde_json::from_str::<ShuangpinScheme>(json).unwrap(),
+                scheme
+            );
         }
     }
 }

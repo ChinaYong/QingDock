@@ -5,13 +5,9 @@
 //! and monotonic pre-baked icon bitmap IDs so painting never touches dangling `HICON`s.
 
 use crate::ui_tokens::{IconTone, RectF, Rgba, UiTokens};
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    ptr::null_mut,
-};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut};
 use windows::{
-    core::{Interface, PCWSTR, w},
+    core::{w, Interface, PCWSTR},
     Win32::{
         Foundation::{HWND as WinHwnd, RECT as WinRect},
         Graphics::{
@@ -27,25 +23,23 @@ use windows::{
                 D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
                 D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
                 D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
-                D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-                D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+                D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+                D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
             },
             DirectWrite::{
-                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-                DWRITE_WORD_WRAPPING_WRAP,
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
+                DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
             },
             Dwm::{
                 DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
-                DWMWCP_ROUND,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
+                DWM_WINDOW_CORNER_PREFERENCE,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::HDC as WinHdc,
@@ -139,7 +133,9 @@ impl ScratchDib {
         let mut bits = null_mut();
         let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bmp.is_null() || bits.is_null() {
-            if !bmp.is_null() { DeleteObject(bmp); }
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
             DeleteDC(dc);
             return false;
         }
@@ -213,7 +209,9 @@ impl Drop for D2dRuntime {
         self.formats.clear();
         self.scratch.release();
         if self.com_initialized {
-            unsafe { CoUninitialize(); }
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -245,11 +243,21 @@ pub(crate) fn rect_to_dip(r: RECT, dpi: u32) -> RectF {
 }
 
 fn to_d2d_color(c: Rgba) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
 }
 
 fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
-    D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+    D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
 }
 
 macro_rules! d2d_pt {
@@ -270,14 +278,18 @@ impl D2dRuntime {
                 match D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
                     Ok(f) => f,
                     Err(_) => {
-                        if com_initialized { CoUninitialize(); }
+                        if com_initialized {
+                            CoUninitialize();
+                        }
                         return None;
                     }
                 };
             let dwrite: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
                 Ok(d) => d,
                 Err(_) => {
-                    if com_initialized { CoUninitialize(); }
+                    if com_initialized {
+                        CoUninitialize();
+                    }
                     return None;
                 }
             };
@@ -298,7 +310,9 @@ impl D2dRuntime {
             let rt = match factory.CreateDCRenderTarget(&props) {
                 Ok(rt) => rt,
                 Err(_) => {
-                    if com_initialized { CoUninitialize(); }
+                    if com_initialized {
+                        CoUninitialize();
+                    }
                     return None;
                 }
             };
@@ -306,11 +320,15 @@ impl D2dRuntime {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             let black = to_d2d_color(Rgba::rgb(0, 0, 0));
             let Ok(brush) = rt.CreateSolidColorBrush(&black, None) else {
-                if com_initialized { CoUninitialize(); }
+                if com_initialized {
+                    CoUninitialize();
+                }
                 return None;
             };
             let Ok(accent_brush) = rt.CreateSolidColorBrush(&black, None) else {
-                if com_initialized { CoUninitialize(); }
+                if com_initialized {
+                    CoUninitialize();
+                }
                 return None;
             };
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -322,7 +340,9 @@ impl D2dRuntime {
                 ..Default::default()
             };
             let Ok(round_stroke) = factory.CreateStrokeStyle(&stroke_props, None) else {
-                if com_initialized { CoUninitialize(); }
+                if com_initialized {
+                    CoUninitialize();
+                }
                 return None;
             };
             Some(Self {
@@ -347,7 +367,11 @@ impl D2dRuntime {
     fn sync_font_pref(&mut self) {
         FONT_PREF.with(|slot| {
             let pref = slot.borrow();
-            let effective = if pref.0.is_empty() { "Segoe UI" } else { pref.0.as_str() };
+            let effective = if pref.0.is_empty() {
+                "Segoe UI"
+            } else {
+                pref.0.as_str()
+            };
             if self.font_family != effective {
                 self.font_family = effective.to_owned();
                 self.formats.clear();
@@ -356,7 +380,14 @@ impl D2dRuntime {
         });
     }
 
-    fn text_format(&mut self, base_size: f32, weight: TextWeight, align: TextAlign, wrap: bool, vcenter: bool) -> Option<IDWriteTextFormat> {
+    fn text_format(
+        &mut self,
+        base_size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        wrap: bool,
+        vcenter: bool,
+    ) -> Option<IDWriteTextFormat> {
         let size = (base_size * self.font_scale).max(8.0);
         let key = TextFormatKey {
             size_tenths: (size * 10.0).round() as u32,
@@ -371,15 +402,18 @@ impl D2dRuntime {
         unsafe {
             let mut family_w: Vec<u16> = self.font_family.encode_utf16().collect();
             family_w.push(0);
-            let fmt = self.dwrite.CreateTextFormat(
-                PCWSTR(family_w.as_ptr()),
-                None,
-                weight.dwrite(),
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("zh-CN"),
-            ).ok()?;
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    PCWSTR(family_w.as_ptr()),
+                    None,
+                    weight.dwrite(),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )
+                .ok()?;
             let _ = fmt.SetTextAlignment(match align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -428,7 +462,8 @@ impl D2dRuntime {
                 None,
                 0.0,
                 WICBitmapPaletteTypeCustom,
-            ).ok()?;
+            )
+            .ok()?;
             let d2d_bmp = self.rt.CreateBitmapFromWicBitmap(&conv, None).ok()?;
             if self.icons.len() >= 192 {
                 self.icons.clear();
@@ -452,7 +487,10 @@ pub(crate) fn prebake_hicon(hicon: HICON) -> u64 {
         if borrow.is_none() {
             *borrow = D2dRuntime::create();
         }
-        borrow.as_mut().and_then(|rt| rt.bake_hicon(hicon)).unwrap_or(0)
+        borrow
+            .as_mut()
+            .and_then(|rt| rt.bake_hicon(hicon))
+            .unwrap_or(0)
     })
 }
 
@@ -472,7 +510,9 @@ pub(crate) fn apply_control_theme(hwnd: HWND, dark: Option<bool>) {
         return;
     }
     type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
     unsafe {
         let mut dll: Vec<u16> = "uxtheme.dll".encode_utf16().collect();
         dll.push(0);
@@ -489,7 +529,11 @@ pub(crate) fn apply_control_theme(hwnd: HWND, dark: Option<bool>) {
         let set_theme: SetWindowThemeFn = std::mem::transmute(proc);
         match dark {
             Some(is_dark) => {
-                let name = if is_dark { "DarkMode_Explorer" } else { "Explorer" };
+                let name = if is_dark {
+                    "DarkMode_Explorer"
+                } else {
+                    "Explorer"
+                };
                 let mut name_w: Vec<u16> = name.encode_utf16().collect();
                 name_w.push(0);
                 let _ = set_theme(hwnd, name_w.as_ptr(), std::ptr::null());
@@ -510,7 +554,11 @@ pub(crate) fn apply_win11_chrome(hwnd: HWND, tokens: Option<UiTokens>) {
     unsafe {
         let h = WinHwnd(hwnd as _);
         let dark = i32::from(tokens.is_some_and(|t| t.dark));
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = if tokens.is_some() { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = if tokens.is_some() {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DEFAULT
+        };
         let border: u32 = tokens.map_or(0xFFFF_FFFF, |t| t.window_border.to_colorref());
         let _ = DwmSetWindowAttribute(
             h,
@@ -541,15 +589,23 @@ pub(crate) struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    pub(crate) fn width(&self) -> f32 { self.width_dip }
-    pub(crate) fn height(&self) -> f32 { self.height_dip }
+    pub(crate) fn width(&self) -> f32 {
+        self.width_dip
+    }
+    pub(crate) fn height(&self) -> f32 {
+        self.height_dip
+    }
 
     pub(crate) fn clear(&mut self, color: Rgba) {
-        unsafe { self.rt.rt.Clear(Some(&to_d2d_color(color))); }
+        unsafe {
+            self.rt.rt.Clear(Some(&to_d2d_color(color)));
+        }
     }
 
     pub(crate) fn fill_rect(&mut self, rect: RectF, color: Rgba) {
-        if rect.is_empty() || color.a <= 0.0 { return; }
+        if rect.is_empty() || color.a <= 0.0 {
+            return;
+        }
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
             self.rt.rt.FillRectangle(&to_d2d_rect(rect), &self.rt.brush);
@@ -557,75 +613,166 @@ impl<'a> Canvas<'a> {
     }
 
     pub(crate) fn fill_rounded_rect(&mut self, rect: RectF, radius: f32, color: Rgba) {
-        if rect.is_empty() || color.a <= 0.0 { return; }
+        if rect.is_empty() || color.a <= 0.0 {
+            return;
+        }
         let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
-        let rr = D2D1_ROUNDED_RECT { rect: to_d2d_rect(rect), radiusX: r, radiusY: r };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(rect),
+            radiusX: r,
+            radiusY: r,
+        };
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
             self.rt.rt.FillRoundedRectangle(&rr, &self.rt.brush);
         }
     }
 
-    pub(crate) fn stroke_rounded_rect(&mut self, rect: RectF, radius: f32, stroke_width: f32, color: Rgba) {
-        if rect.is_empty() || stroke_width <= 0.0 || color.a <= 0.0 { return; }
+    pub(crate) fn stroke_rounded_rect(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        stroke_width: f32,
+        color: Rgba,
+    ) {
+        if rect.is_empty() || stroke_width <= 0.0 || color.a <= 0.0 {
+            return;
+        }
         let inset = stroke_width * 0.5;
         let inner = rect.inset(inset, inset);
-        let r = (radius - inset).max(0.0).min(inner.w * 0.5).min(inner.h * 0.5);
-        let rr = D2D1_ROUNDED_RECT { rect: to_d2d_rect(inner), radiusX: r, radiusY: r };
+        let r = (radius - inset)
+            .max(0.0)
+            .min(inner.w * 0.5)
+            .min(inner.h * 0.5);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(inner),
+            radiusX: r,
+            radiusY: r,
+        };
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
-            self.rt.rt.DrawRoundedRectangle(&rr, &self.rt.brush, stroke_width, None);
+            self.rt
+                .rt
+                .DrawRoundedRectangle(&rr, &self.rt.brush, stroke_width, None);
         }
     }
 
     pub(crate) fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
-        if radius <= 0.0 || color.a <= 0.0 { return; }
-        let ellipse = D2D1_ELLIPSE { point: d2d_pt!(cx, cy), radiusX: radius, radiusY: radius };
+        if radius <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let ellipse = D2D1_ELLIPSE {
+            point: d2d_pt!(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
             self.rt.rt.FillEllipse(&ellipse, &self.rt.brush);
         }
     }
 
-    pub(crate) fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, stroke_width: f32, color: Rgba) {
-        if radius <= 0.0 || stroke_width <= 0.0 || color.a <= 0.0 { return; }
-        let ellipse = D2D1_ELLIPSE { point: d2d_pt!(cx, cy), radiusX: radius, radiusY: radius };
+    pub(crate) fn stroke_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke_width: f32,
+        color: Rgba,
+    ) {
+        if radius <= 0.0 || stroke_width <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let ellipse = D2D1_ELLIPSE {
+            point: d2d_pt!(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
-            self.rt.rt.DrawEllipse(&ellipse, &self.rt.brush, stroke_width, &self.rt.round_stroke);
+            self.rt.rt.DrawEllipse(
+                &ellipse,
+                &self.rt.brush,
+                stroke_width,
+                &self.rt.round_stroke,
+            );
         }
     }
 
-    pub(crate) fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Rgba) {
-        if width <= 0.0 || color.a <= 0.0 { return; }
+    pub(crate) fn draw_line(
+        &mut self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        color: Rgba,
+    ) {
+        if width <= 0.0 || color.a <= 0.0 {
+            return;
+        }
         unsafe {
             self.rt.brush.SetColor(&to_d2d_color(color));
-            self.rt.rt.DrawLine(d2d_pt!(x1, y1), d2d_pt!(x2, y2), &self.rt.brush, width, &self.rt.round_stroke);
+            self.rt.rt.DrawLine(
+                d2d_pt!(x1, y1),
+                d2d_pt!(x2, y2),
+                &self.rt.brush,
+                width,
+                &self.rt.round_stroke,
+            );
         }
     }
 
-    pub(crate) fn stroke_polyline(&mut self, points: &[(f32, f32)], closed: bool, width: f32, color: Rgba) {
-        if points.len() < 2 || width <= 0.0 || color.a <= 0.0 { return; }
+    pub(crate) fn stroke_polyline(
+        &mut self,
+        points: &[(f32, f32)],
+        closed: bool,
+        width: f32,
+        color: Rgba,
+    ) {
+        if points.len() < 2 || width <= 0.0 || color.a <= 0.0 {
+            return;
+        }
         unsafe {
-            let Ok(geo): windows::core::Result<ID2D1PathGeometry> = self.rt.factory.CreatePathGeometry() else { return; };
-            let Ok(sink) = geo.Open() else { return; };
+            let Ok(geo): windows::core::Result<ID2D1PathGeometry> =
+                self.rt.factory.CreatePathGeometry()
+            else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
             sink.BeginFigure(d2d_pt!(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
             for &(x, y) in &points[1..] {
                 sink.AddLine(d2d_pt!(x, y));
             }
-            sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
             if sink.Close().is_ok() {
                 self.rt.brush.SetColor(&to_d2d_color(color));
-                self.rt.rt.DrawGeometry(&geo, &self.rt.brush, width, &self.rt.round_stroke);
+                self.rt
+                    .rt
+                    .DrawGeometry(&geo, &self.rt.brush, width, &self.rt.round_stroke);
             }
         }
     }
 
     pub(crate) fn fill_polygon(&mut self, points: &[(f32, f32)], color: Rgba) {
-        if points.len() < 3 || color.a <= 0.0 { return; }
+        if points.len() < 3 || color.a <= 0.0 {
+            return;
+        }
         unsafe {
-            let Ok(geo): windows::core::Result<ID2D1PathGeometry> = self.rt.factory.CreatePathGeometry() else { return; };
-            let Ok(sink) = geo.Open() else { return; };
+            let Ok(geo): windows::core::Result<ID2D1PathGeometry> =
+                self.rt.factory.CreatePathGeometry()
+            else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
             sink.BeginFigure(d2d_pt!(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_FILLED);
             for &(x, y) in &points[1..] {
                 sink.AddLine(d2d_pt!(x, y));
@@ -648,7 +795,11 @@ impl<'a> Canvas<'a> {
                 rect.w + spread,
                 rect.h + spread * 0.5,
             );
-            self.fill_rounded_rect(sr, radius + spread * 0.4, tokens.shadow.with_alpha(base_a * mult));
+            self.fill_rounded_rect(
+                sr,
+                radius + spread * 0.4,
+                tokens.shadow.with_alpha(base_a * mult),
+            );
         }
     }
 
@@ -663,7 +814,18 @@ impl<'a> Canvas<'a> {
         vcenter: bool,
         color: Rgba,
     ) {
-        self.draw_text_marked(text, rect, size, weight, align, wrap, vcenter, color, &[], color);
+        self.draw_text_marked(
+            text,
+            rect,
+            size,
+            weight,
+            align,
+            wrap,
+            vcenter,
+            color,
+            &[],
+            color,
+        );
     }
 
     /// Draw DirectWrite text with optional UTF-16 highlight spans rendered in bold `accent`.
@@ -680,11 +842,19 @@ impl<'a> Canvas<'a> {
         marks: &[(u32, u32)],
         accent: Rgba,
     ) {
-        if text.is_empty() || rect.is_empty() { return; }
-        let Some(fmt) = self.rt.text_format(size, weight, align, wrap, vcenter) else { return; };
+        if text.is_empty() || rect.is_empty() {
+            return;
+        }
+        let Some(fmt) = self.rt.text_format(size, weight, align, wrap, vcenter) else {
+            return;
+        };
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let Ok(layout) = self.rt.dwrite.CreateTextLayout(&wide, &fmt, rect.w.max(1.0), rect.h.max(1.0)) else {
+            let Ok(layout) =
+                self.rt
+                    .dwrite
+                    .CreateTextLayout(&wide, &fmt, rect.w.max(1.0), rect.h.max(1.0))
+            else {
                 return;
             };
             if !marks.is_empty() {
@@ -694,7 +864,10 @@ impl<'a> Canvas<'a> {
                     for &(start, end) in marks {
                         if start < end && start < total {
                             let len = end.min(total) - start;
-                            let range = DWRITE_TEXT_RANGE { startPosition: start, length: len };
+                            let range = DWRITE_TEXT_RANGE {
+                                startPosition: start,
+                                length: len,
+                            };
                             let _ = layout.SetDrawingEffect(&effect, range);
                             let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
                         }
@@ -702,7 +875,12 @@ impl<'a> Canvas<'a> {
                 }
             }
             self.rt.brush.SetColor(&to_d2d_color(color));
-            self.rt.rt.DrawTextLayout(d2d_pt!(rect.x, rect.y), &layout, &self.rt.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.rt.rt.DrawTextLayout(
+                d2d_pt!(rect.x, rect.y),
+                &layout,
+                &self.rt.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
     }
 
@@ -711,7 +889,9 @@ impl<'a> Canvas<'a> {
         if bitmap_id == 0 {
             return false;
         }
-        let Some(bmp) = self.rt.icons.get(&bitmap_id).cloned() else { return false; };
+        let Some(bmp) = self.rt.icons.get(&bitmap_id).cloned() else {
+            return false;
+        };
         unsafe {
             let dest = to_d2d_rect(rect);
             self.rt.rt.DrawBitmap(
@@ -729,10 +909,19 @@ impl<'a> Canvas<'a> {
         let radius = 10.0;
         self.draw_soft_shadow(rect, radius, tokens);
         self.fill_rounded_rect(rect, radius, tokens.paper);
-        let border = if focused { tokens.cta.with_alpha(0.55) } else { tokens.line };
+        let border = if focused {
+            tokens.cta.with_alpha(0.55)
+        } else {
+            tokens.line
+        };
         self.stroke_rounded_rect(rect, radius, 1.0, border);
         if focused {
-            let bar = RectF::new(rect.x + 8.0, rect.bottom() - 2.0, (rect.w - 16.0).max(0.0), 2.0);
+            let bar = RectF::new(
+                rect.x + 8.0,
+                rect.bottom() - 2.0,
+                (rect.w - 16.0).max(0.0),
+                2.0,
+            );
             self.fill_rounded_rect(bar, 1.0, tokens.cta);
         }
     }
@@ -740,7 +929,16 @@ impl<'a> Canvas<'a> {
     pub(crate) fn draw_kbd_chip(&mut self, rect: RectF, label: &str, tokens: UiTokens) {
         self.fill_rounded_rect(rect, 5.0, tokens.paper);
         self.stroke_rounded_rect(rect, 5.0, 1.0, tokens.line);
-        self.draw_text(label, rect, 11.0, TextWeight::SemiBold, TextAlign::Center, false, true, tokens.muted);
+        self.draw_text(
+            label,
+            rect,
+            11.0,
+            TextWeight::SemiBold,
+            TextAlign::Center,
+            false,
+            true,
+            tokens.muted,
+        );
     }
 
     pub(crate) fn draw_icon_box(
@@ -781,20 +979,35 @@ pub(crate) unsafe fn paint_buffered(
         if borrow.is_none() {
             *borrow = D2dRuntime::create();
         }
-        let Some(rt) = borrow.as_mut() else { return false; };
+        let Some(rt) = borrow.as_mut() else {
+            return false;
+        };
         rt.sync_font_pref();
         if !rt.scratch.ensure(target_dc, w, h) {
             return false;
         }
-        let bind_rect = WinRect { left: 0, top: 0, right: w, bottom: h };
-        if rt.rt.BindDC(WinHdc(rt.scratch.dc as _), &bind_rect).is_err() {
+        let bind_rect = WinRect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if rt
+            .rt
+            .BindDC(WinHdc(rt.scratch.dc as _), &bind_rect)
+            .is_err()
+        {
             *borrow = None;
             return false;
         }
         rt.rt.SetDpi(dpi_f, dpi_f);
         rt.rt.BeginDraw();
         {
-            let mut canvas = Canvas { rt, width_dip, height_dip };
+            let mut canvas = Canvas {
+                rt,
+                width_dip,
+                height_dip,
+            };
             paint(&mut canvas);
         }
         let end = rt.rt.EndDraw(None, None);
@@ -802,7 +1015,17 @@ pub(crate) unsafe fn paint_buffered(
             *borrow = None;
             return false;
         }
-        BitBlt(target_dc, dest_rect.left, dest_rect.top, w, h, rt.scratch.dc, 0, 0, SRCCOPY);
+        BitBlt(
+            target_dc,
+            dest_rect.left,
+            dest_rect.top,
+            w,
+            h,
+            rt.scratch.dc,
+            0,
+            0,
+            SRCCOPY,
+        );
         true
     })
 }
@@ -834,14 +1057,25 @@ mod tests {
             let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!bmp.is_null());
             let old = SelectObject(dc, bmp);
-            let rect = RECT { left: 0, top: 0, right: 240, bottom: 120 };
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 240,
+                bottom: 120,
+            };
             let painted = paint_buffered(dc, rect, 96, |c| {
                 let t = UiTokens::LIGHT;
                 c.clear(t.bg);
                 c.draw_search_card(RectF::new(12.0, 12.0, 216.0, 48.0), true, t);
-                c.draw_icon_box(RectF::new(20.0, 68.0, 36.0, 36.0), 9.0, IconTone::Violet, t, |c, r, fg| {
-                    draw_icon(c, UiIcon::Sparkles, r, fg);
-                });
+                c.draw_icon_box(
+                    RectF::new(20.0, 68.0, 36.0, 36.0),
+                    9.0,
+                    IconTone::Violet,
+                    t,
+                    |c, r, fg| {
+                        draw_icon(c, UiIcon::Sparkles, r, fg);
+                    },
+                );
                 c.draw_text_marked(
                     "轻坞 QingDock",
                     RectF::new(66.0, 68.0, 150.0, 36.0),

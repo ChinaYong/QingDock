@@ -103,7 +103,11 @@ pub(crate) fn build_view(snapshot: &PanelSnapshot<'_>) -> PanelView {
     let has_object = snapshot.object.kind() != InputKind::None;
 
     let (state, title, reason) = if let Some(error) = snapshot.error {
-        (PanelState::Unavailable, "未能读取选区".to_owned(), Some(compact_reason(error)))
+        (
+            PanelState::Unavailable,
+            "未能读取选区".to_owned(),
+            Some(compact_reason(error)),
+        )
     } else if has_object {
         (
             PanelState::Ready,
@@ -171,7 +175,11 @@ pub(crate) fn compact_reason(raw: &str) -> String {
         .or_else(|| first.strip_suffix("，请改用手动复制粘贴"))
         .unwrap_or(first)
         .trim();
-    let base = if trimmed.is_empty() { &cleaned } else { trimmed };
+    let base = if trimmed.is_empty() {
+        &cleaned
+    } else {
+        trimmed
+    };
     let compact = match base {
         "没有可读选区" | "无法确认选区" => "可手动复制文字，再到主页粘贴",
         "读取选区超时" => "读取选区超时，可手动复制文字",
@@ -198,7 +206,11 @@ fn object_summary(object: &HostInput, kinds: &[ShellItemKind]) -> String {
             };
             if let Some(name) = path.file_name() {
                 let short = truncate_chars(
-                    &name.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>(),
+                    &name
+                        .to_string_lossy()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>(),
                     MAX_FILE_NAME_CHARS,
                 );
                 if !short.is_empty() {
@@ -210,10 +222,15 @@ fn object_summary(object: &HostInput, kinds: &[ShellItemKind]) -> String {
         if kinds.len() != files.len() {
             return format!("已接收 {} 项", files.len());
         }
-        let folders = kinds.iter().filter(|kind| **kind == ShellItemKind::Folder).count();
+        let folders = kinds
+            .iter()
+            .filter(|kind| **kind == ShellItemKind::Folder)
+            .count();
         return match folders {
             n if n == files.len() => format!("已选中 {n} 个文件夹"),
-            0 if kinds.iter().all(|kind| *kind == ShellItemKind::File) => format!("已选中 {} 个文件", files.len()),
+            0 if kinds.iter().all(|kind| *kind == ShellItemKind::File) => {
+                format!("已选中 {} 个文件", files.len())
+            }
             0 => format!("已选中 {} 项", files.len()),
             n => format!("已选中 {} 项（{n} 个文件夹）", files.len()),
         };
@@ -298,8 +315,16 @@ pub(crate) fn compute_pick_layout(
     let norm_top_pad = px(10);
     let norm_header_gap = px(10);
     let norm_sec_gap = px(8);
-    let footer_h = if input.has_copy || visible_rows > 0 { px(30) } else { 0 };
-    let norm_footer_gap = if footer_h > 0 || input.has_status { px(8) } else { 0 };
+    let footer_h = if input.has_copy || visible_rows > 0 {
+        px(30)
+    } else {
+        0
+    };
+    let norm_footer_gap = if footer_h > 0 || input.has_status {
+        px(8)
+    } else {
+        0
+    };
     let norm_status_gap = if footer_h > 0 { px(6) } else { 0 };
     let full_status_h = px(20);
     let full_translation_h = px(98);
@@ -307,8 +332,8 @@ pub(crate) fn compute_pick_layout(
     let norm_bottom_pad = if input.has_status { px(10) } else { px(12) };
 
     let section_count = usize::from(pref_hint > 0) + usize::from(pref_list > 0);
-    let pref_content_h = pref_hint + pref_list
-        + section_count.saturating_sub(1) as i32 * norm_sec_gap;
+    let pref_content_h =
+        pref_hint + pref_list + section_count.saturating_sub(1) as i32 * norm_sec_gap;
     let norm_footer_reserve = footer_h
         + if input.has_status {
             norm_status_gap + full_status_h + norm_bottom_pad
@@ -362,7 +387,11 @@ pub(crate) fn compute_pick_layout(
 
         let y_start = top_pad + header_h + header_gap;
         let st_h = if use_status { full_status_h } else { 0 };
-        let tr_h = if use_translation && input.has_translation { full_translation_h } else { 0 };
+        let tr_h = if use_translation && input.has_translation {
+            full_translation_h
+        } else {
+            0
+        };
         let footer_reserve = footer_h
             + if use_status {
                 status_gap + st_h + bottom_pad
@@ -373,7 +402,13 @@ pub(crate) fn compute_pick_layout(
         let budget = client_h - y_start - footer_gap - footer_reserve;
 
         let min_hint = if use_hint { pref_hint } else { 0 };
-        let min_list = if !use_list { 0 } else if grid.is_some() { pref_list } else { row_height };
+        let min_list = if !use_list {
+            0
+        } else if grid.is_some() {
+            pref_list
+        } else {
+            row_height
+        };
         let count = usize::from(use_hint) + usize::from(use_list);
         let gaps = count.saturating_sub(1) as i32 * sec_gap;
         let min_total = min_hint + min_list + gaps;
@@ -381,7 +416,11 @@ pub(crate) fn compute_pick_layout(
             return None;
         }
 
-        let list_h = if use_list { (budget - min_hint - gaps).min(pref_list) } else { 0 };
+        let list_h = if use_list {
+            (budget - min_hint - gaps).min(pref_list)
+        } else {
+            0
+        };
         Some(Packed {
             top_pad,
             header_gap,
@@ -400,13 +439,37 @@ pub(crate) fn compute_pick_layout(
     let c_gap = px(4);
     // Preserve the reason or a complete action row as space gets tight.
     let packed = try_pack(
-        norm_top_pad, norm_header_gap, norm_sec_gap, norm_footer_gap,
-        norm_status_gap, norm_bottom_pad, true, true, true, true,
+        norm_top_pad,
+        norm_header_gap,
+        norm_sec_gap,
+        norm_footer_gap,
+        norm_status_gap,
+        norm_bottom_pad,
+        true,
+        true,
+        true,
+        true,
     )
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, true))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, false))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, false, false))
-    .or_else(|| try_pack(c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, false))
+    .or_else(|| {
+        try_pack(
+            c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, true,
+        )
+    })
+    .or_else(|| {
+        try_pack(
+            c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, true, false,
+        )
+    })
+    .or_else(|| {
+        try_pack(
+            c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, true, false, false,
+        )
+    })
+    .or_else(|| {
+        try_pack(
+            c_pad, c_gap, c_gap, c_gap, c_gap, c_pad, true, false, false, false,
+        )
+    })
     .unwrap_or(Packed {
         top_pad: c_pad,
         header_gap: c_gap,
@@ -422,7 +485,11 @@ pub(crate) fn compute_pick_layout(
 
     let more_w = px(32).min((content_w / 4).max(1));
     let more_x = (client_w - gutter - more_w).max(gutter);
-    let toggle_w = if visible_rows > 0 && content_w >= px(180) { px(60) } else { 0 };
+    let toggle_w = if visible_rows > 0 && content_w >= px(180) {
+        px(60)
+    } else {
+        0
+    };
     let title_w = (more_x - gap - gutter - if toggle_w > 0 { toggle_w + gap } else { 0 }).max(1);
     let title = LayoutRect {
         x: gutter,
@@ -438,7 +505,9 @@ pub(crate) fn compute_pick_layout(
     };
 
     let layout_toggle = LayoutRect {
-        x: more_x - gap - toggle_w, y: packed.top_pad, width: toggle_w,
+        x: more_x - gap - toggle_w,
+        y: packed.top_pad,
+        width: toggle_w,
         height: if toggle_w > 0 { header_h } else { 0 },
     };
     let y_start = packed.top_pad + header_h + packed.header_gap;
@@ -480,7 +549,12 @@ pub(crate) fn compute_pick_layout(
             packed.bottom_pad
         };
     let footer_y = if client_h >= y_start + footer_reserve {
-        (client_h - footer_reserve).max(content_bottom + packed.footer_gap.min((client_h - footer_reserve - content_bottom).max(0)))
+        (client_h - footer_reserve).max(
+            content_bottom
+                + packed
+                    .footer_gap
+                    .min((client_h - footer_reserve - content_bottom).max(0)),
+        )
     } else {
         content_bottom + packed.footer_gap
     };
@@ -488,7 +562,11 @@ pub(crate) fn compute_pick_layout(
     // clamps the client, share only space the copy target can spare.
     let copy_reserve = if input.has_copy { px(116) + gap } else { 0 };
     let pin_w = px(76).min((content_w - copy_reserve).max(content_w / 4).max(1));
-    let copy_avail = if visible_rows > 0 { (content_w - pin_w - gap).max(1) } else { content_w };
+    let copy_avail = if visible_rows > 0 {
+        (content_w - pin_w - gap).max(1)
+    } else {
+        content_w
+    };
     let copy = LayoutRect {
         x: gutter,
         y: footer_y,
@@ -558,7 +636,13 @@ pub(crate) fn plan_grid(
     work_area: (i32, i32),
     font_line_px: i32,
 ) -> Result<GridPlan, GridFallback> {
-    plan_grid_budget(input, state, work_area, font_line_px, GRID_COLUMNS * GRID_MAX_ROWS)
+    plan_grid_budget(
+        input,
+        state,
+        work_area,
+        font_line_px,
+        GRID_COLUMNS * GRID_MAX_ROWS,
+    )
 }
 
 /// One additional built-in question must not displace any existing text action.
@@ -570,7 +654,13 @@ pub(crate) fn plan_grid_with_text_question(
     font_line_px: i32,
 ) -> Result<GridPlan, GridFallback> {
     let extra = usize::from(state == PanelState::Ready && input.has_copy);
-    plan_grid_budget(input, state, work_area, font_line_px, GRID_COLUMNS * GRID_MAX_ROWS + extra)
+    plan_grid_budget(
+        input,
+        state,
+        work_area,
+        font_line_px,
+        GRID_COLUMNS * GRID_MAX_ROWS + extra,
+    )
 }
 
 fn plan_grid_budget(
@@ -651,7 +741,10 @@ mod tests {
         });
         assert_eq!(unavailable.state, PanelState::Unavailable);
         assert_eq!(unavailable.title, "未能读取选区");
-        assert_eq!(unavailable.reason.as_deref(), Some("可手动复制文字，再到主页粘贴"));
+        assert_eq!(
+            unavailable.reason.as_deref(),
+            Some("可手动复制文字，再到主页粘贴")
+        );
         assert_eq!(unavailable.hint_text(), "可手动复制文字，再到主页粘贴");
         assert!(unavailable.show_hint);
         assert!(!unavailable.show_list);
@@ -662,22 +755,46 @@ mod tests {
     fn unavailable_reasons_stay_compact_single_line_and_bounded() {
         for (raw, expected) in [
             ("不读取密码字段。", "不读取密码字段"),
-            ("没有可读选区。可手动复制并粘贴。", "可手动复制文字，再到主页粘贴"),
+            (
+                "没有可读选区。可手动复制并粘贴。",
+                "可手动复制文字，再到主页粘贴",
+            ),
             ("文件选区不明，重选后呼出。", "文件选区不明，重选后呼出"),
-            ("上次选区读取尚未结束。可手动复制并粘贴。", "上次选区读取尚未结束"),
-            ("无法确认选区。未向原应用发送复制，请手动复制并粘贴。", "可手动复制文字，再到主页粘贴"),
+            (
+                "上次选区读取尚未结束。可手动复制并粘贴。",
+                "上次选区读取尚未结束",
+            ),
+            (
+                "无法确认选区。未向原应用发送复制，请手动复制并粘贴。",
+                "可手动复制文字，再到主页粘贴",
+            ),
             ("不读取密码字段。", "不读取密码字段"),
-            ("剪贴板含非纯文本，未自动覆盖。", "剪贴板含非纯文本，未自动覆盖"),
+            (
+                "剪贴板含非纯文本，未自动覆盖。",
+                "剪贴板含非纯文本，未自动覆盖",
+            ),
             ("前台窗口或输入位置已改变。", "前台窗口或输入位置已改变"),
             ("读取选区超时。", "读取选区超时，可手动复制文字"),
             ("本次未取得文本选区接口。", "本次未取得选区接口，可手动复制"),
-            ("应用未返回可读的选区范围。", "应用未返回可读范围，可手动复制"),
+            (
+                "应用未返回可读的选区范围。",
+                "应用未返回可读范围，可手动复制",
+            ),
             ("无法确认选区的焦点来源。", "选区焦点未确认，可手动复制文字"),
             ("未能确认同一文档的焦点。", "文档焦点未确认，请在原处重选"),
-            ("未取得同一文档的兼容选区接口。", "未取得文档选区接口，可手动复制"),
+            (
+                "未取得同一文档的兼容选区接口。",
+                "未取得文档选区接口，可手动复制",
+            ),
             ("未能核实文档的文字范围。", "文档范围未确认，可手动复制"),
-            ("接口返回对象占位符，选区未核实。", "接口返回了占位符，选区未核实"),
-            ("剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。", "剪贴板含非纯文本，未自动覆盖"),
+            (
+                "接口返回对象占位符，选区未核实。",
+                "接口返回了占位符，选区未核实",
+            ),
+            (
+                "剪贴板含非纯文本，未自动覆盖；请改用手动复制粘贴。",
+                "剪贴板含非纯文本，未自动覆盖",
+            ),
             ("没有复制到文本，可手动复制并粘贴。", "没有复制到文本"),
             (" \r\n\t\0 ", "未能读取当前选区"),
         ] {
@@ -687,7 +804,8 @@ mod tests {
             assert!(reason.chars().count() <= MAX_REASON_CHARS + 1);
         }
 
-        let long = format!("这是一段非常长的错误说明\n包含换行\t并且超过二十二个字符限制的详细诊断");
+        let long =
+            format!("这是一段非常长的错误说明\n包含换行\t并且超过二十二个字符限制的详细诊断");
         let compact = compact_reason(&long);
         assert!(compact.ends_with('…'));
         assert_eq!(compact.chars().count(), MAX_REASON_CHARS + 1);
@@ -702,14 +820,18 @@ mod tests {
             ..snapshot()
         });
         assert_eq!(text_view.state, PanelState::Ready);
-        assert_eq!(text_view.title, format!("已选中 {} 个字符", secret_url.chars().count()));
+        assert_eq!(
+            text_view.title,
+            format!("已选中 {} 个字符", secret_url.chars().count())
+        );
         assert!(!text_view.title.contains("example.invalid"));
         assert!(!text_view.title.contains("secret-value-99"));
         assert_eq!(text_view.reason, None);
         assert!(text_view.show_copy_button);
 
         let root = std::env::temp_dir().join("private-secret-folder");
-        let file = HostInput::files(vec![root.join("report-with-very-long-name-2026.txt")]).unwrap();
+        let file =
+            HostInput::files(vec![root.join("report-with-very-long-name-2026.txt")]).unwrap();
         let file_view = build_view(&PanelSnapshot {
             object: &file,
             file_kinds: &[ShellItemKind::File],
@@ -734,17 +856,27 @@ mod tests {
         assert!(!mixed_view.title.contains("note.md"));
 
         let unknown = build_view(&PanelSnapshot {
-            object: &file, file_kinds: &[ShellItemKind::Unknown], ..snapshot()
+            object: &file,
+            file_kinds: &[ShellItemKind::Unknown],
+            ..snapshot()
         });
         assert!(unknown.title.starts_with("已选中项目："));
         let mixed_unknown = build_view(&PanelSnapshot {
-            object: &mixed, file_kinds: &[ShellItemKind::File, ShellItemKind::Unknown], ..snapshot()
+            object: &mixed,
+            file_kinds: &[ShellItemKind::File, ShellItemKind::Unknown],
+            ..snapshot()
         });
         assert_eq!(mixed_unknown.title, "已选中 2 项");
 
-        let pasted = build_view(&PanelSnapshot { object: &mixed, ..snapshot() });
+        let pasted = build_view(&PanelSnapshot {
+            object: &mixed,
+            ..snapshot()
+        });
         assert_eq!(pasted.title, "已接收 2 项");
-        let single_paste = build_view(&PanelSnapshot { object: &file, ..snapshot() });
+        let single_paste = build_view(&PanelSnapshot {
+            object: &file,
+            ..snapshot()
+        });
         assert!(single_paste.title.starts_with("已接收项目："));
         assert!(!single_paste.title.contains("private-secret-folder"));
 
@@ -802,7 +934,10 @@ mod tests {
             assert!(!nul_view.show_list);
         }
 
-        assert_eq!(validate_captured_text(Ok(Some(" \r\n\t ".to_owned()))), Ok(None));
+        assert_eq!(
+            validate_captured_text(Ok(Some(" \r\n\t ".to_owned()))),
+            Ok(None)
+        );
     }
 
     fn assert_inside(outer_w: i32, outer_h: i32, rect: LayoutRect, label: &str) {
@@ -810,8 +945,16 @@ mod tests {
         assert!(rect.height > 0, "{label}: height <= 0 ({rect:?})");
         assert!(rect.x >= 0, "{label}: x < 0 ({rect:?})");
         assert!(rect.y >= 0, "{label}: y < 0 ({rect:?})");
-        assert!(rect.right() <= outer_w, "{label}: right {} > {outer_w}", rect.right());
-        assert!(rect.bottom() <= outer_h, "{label}: bottom {} > {outer_h}", rect.bottom());
+        assert!(
+            rect.right() <= outer_w,
+            "{label}: right {} > {outer_w}",
+            rect.right()
+        );
+        assert!(
+            rect.bottom() <= outer_h,
+            "{label}: bottom {} > {outer_h}",
+            rect.bottom()
+        );
     }
 
     fn assert_valid_layout(
@@ -824,21 +967,36 @@ mod tests {
         let h = layout.client_height;
         assert_inside(w, h, layout.title, &format!("{label}.title"));
         assert_inside(w, h, layout.more, &format!("{label}.more"));
-        assert_eq!(layout.title.y, layout.more.y, "{label}: header y misaligned");
-        assert_eq!(layout.title.height, layout.more.height, "{label}: header h misaligned");
-        assert!(layout.title.right() < layout.more.x, "{label}: title overlaps more");
+        assert_eq!(
+            layout.title.y, layout.more.y,
+            "{label}: header y misaligned"
+        );
+        assert_eq!(
+            layout.title.height, layout.more.height,
+            "{label}: header h misaligned"
+        );
+        assert!(
+            layout.title.right() < layout.more.x,
+            "{label}: title overlaps more"
+        );
 
         let mut cursor_bottom = layout.title.bottom();
         if input.has_hint && (!allow_collapse || layout.hint.height > 0) {
             assert_inside(w, h, layout.hint, &format!("{label}.hint"));
-            assert!(cursor_bottom <= layout.hint.y, "{label}: hint overlaps previous");
+            assert!(
+                cursor_bottom <= layout.hint.y,
+                "{label}: hint overlaps previous"
+            );
             cursor_bottom = layout.hint.bottom();
         } else {
             assert_eq!(layout.hint.height, 0, "{label}: hidden hint must collapse");
         }
         if input.item_count > 0 && (!allow_collapse || layout.list.height > 0) {
             assert_inside(w, h, layout.list, &format!("{label}.list"));
-            assert!(cursor_bottom <= layout.list.y, "{label}: list overlaps previous");
+            assert!(
+                cursor_bottom <= layout.list.y,
+                "{label}: list overlaps previous"
+            );
             assert!(
                 layout.list.height >= layout.row_height,
                 "{label}: visible list height {} must fit at least one full row {}",
@@ -847,7 +1005,10 @@ mod tests {
             );
             cursor_bottom = layout.list.bottom();
         } else {
-            assert_eq!(layout.list.height, 0, "{label}: empty/collapsed list must be 0");
+            assert_eq!(
+                layout.list.height, 0,
+                "{label}: empty/collapsed list must be 0"
+            );
         }
 
         let mut last_bottom = cursor_bottom;
@@ -864,14 +1025,23 @@ mod tests {
             }
         }
         if layout.copy.height > 0 && layout.pin.height > 0 {
-            assert!(layout.copy.right() < layout.pin.x, "{label}: copy overlaps pin");
+            assert!(
+                layout.copy.right() < layout.pin.x,
+                "{label}: copy overlaps pin"
+            );
         }
 
         if input.has_status && (!allow_collapse || layout.status.height > 0) {
             assert_inside(w, h, layout.status, &format!("{label}.status"));
-            assert!(last_bottom <= layout.status.y, "{label}: status overlaps content");
+            assert!(
+                last_bottom <= layout.status.y,
+                "{label}: status overlaps content"
+            );
         } else {
-            assert_eq!(layout.status.height, 0, "{label}: empty/collapsed status must be 0");
+            assert_eq!(
+                layout.status.height, 0,
+                "{label}: empty/collapsed status must be 0"
+            );
         }
     }
 
@@ -891,13 +1061,17 @@ mod tests {
                 let line = px(18);
                 let plan = match count {
                     0 => {
-                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
-                            Err(GridFallback::NoActions));
+                        assert_eq!(
+                            plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::NoActions)
+                        );
                         continue;
                     }
                     9 => {
-                        assert_eq!(plan_grid(input, PanelState::Ready, (1600, 1200), line),
-                            Err(GridFallback::TooManyActions));
+                        assert_eq!(
+                            plan_grid(input, PanelState::Ready, (1600, 1200), line),
+                            Err(GridFallback::TooManyActions)
+                        );
                         continue;
                     }
                     _ => plan_grid(input, PanelState::Ready, (1600, 1200), line).unwrap(),
@@ -909,13 +1083,20 @@ mod tests {
                 assert_eq!(min, 4 * px(80) + 2 * (px(12) + PANEL_BORDER_PX));
                 assert_eq!(max, px(GRID_MAX_WINDOW_DIP));
                 assert_eq!(plan.min_card, (px(64), px(46) + line * 2));
-                assert_eq!(height, original.window_height - original.list.height
-                    + count.div_ceil(4) as i32 * plan.slot.1);
+                assert_eq!(
+                    height,
+                    original.window_height - original.list.height
+                        + count.div_ceil(4) as i32 * plan.slot.1
+                );
                 assert!(plan_grid(input, PanelState::NoInput, (min, height), line).is_ok());
-                assert_eq!(plan_grid(input, PanelState::Ready, (min - 1, height), line),
-                    Err(GridFallback::TooNarrow));
-                assert_eq!(plan_grid(input, PanelState::Ready, (min, height - 1), line),
-                    Err(GridFallback::TooShort));
+                assert_eq!(
+                    plan_grid(input, PanelState::Ready, (min - 1, height), line),
+                    Err(GridFallback::TooNarrow)
+                );
+                assert_eq!(
+                    plan_grid(input, PanelState::Ready, (min, height - 1), line),
+                    Err(GridFallback::TooShort)
+                );
             }
         }
     }
@@ -923,24 +1104,55 @@ mod tests {
     #[test]
     fn contextual_ninth_text_action_keeps_all_rows_only_if_they_fit() {
         let nine = PanelLayoutInput {
-            dpi: 96, item_count: 9, has_hint: false, has_copy: true, has_status: true,
+            dpi: 96,
+            item_count: 9,
+            has_hint: false,
+            has_copy: true,
+            has_status: true,
             has_translation: false,
         };
-        let eight = PanelLayoutInput { item_count: 8, ..nine };
+        let eight = PanelLayoutInput {
+            item_count: 8,
+            ..nine
+        };
         let plan = plan_grid_with_text_question(nine, PanelState::Ready, (360, 560), 18).unwrap();
         let layout = compute_pick_layout(nine, None, Some(&plan));
         assert_eq!(layout.list.height, 3 * plan.slot.1);
         assert_valid_layout(nine, layout, false, "third text question row");
         assert!(layout.list.bottom() < layout.copy.y && layout.pin.bottom() < layout.status.y);
-        assert_eq!(plan_grid_with_text_question(eight, PanelState::Ready, (360, 560), 18),
-            plan_grid(eight, PanelState::Ready, (360, 560), 18));
-        assert_eq!(plan_grid(nine, PanelState::Ready, (360, 560), 18), Err(GridFallback::TooManyActions));
-        assert_eq!(plan_grid_with_text_question(nine, PanelState::NoInput, (360, 560), 18),
-            Err(GridFallback::TooManyActions));
-        assert_eq!(plan_grid_with_text_question(PanelLayoutInput { item_count: 10, ..nine },
-            PanelState::Ready, (360, 560), 18), Err(GridFallback::TooManyActions));
-        assert_eq!(plan_grid_with_text_question(nine, PanelState::Ready,
-            (360, plan.min_window_height - 1), 18), Err(GridFallback::TooShort));
+        assert_eq!(
+            plan_grid_with_text_question(eight, PanelState::Ready, (360, 560), 18),
+            plan_grid(eight, PanelState::Ready, (360, 560), 18)
+        );
+        assert_eq!(
+            plan_grid(nine, PanelState::Ready, (360, 560), 18),
+            Err(GridFallback::TooManyActions)
+        );
+        assert_eq!(
+            plan_grid_with_text_question(nine, PanelState::NoInput, (360, 560), 18),
+            Err(GridFallback::TooManyActions)
+        );
+        assert_eq!(
+            plan_grid_with_text_question(
+                PanelLayoutInput {
+                    item_count: 10,
+                    ..nine
+                },
+                PanelState::Ready,
+                (360, 560),
+                18
+            ),
+            Err(GridFallback::TooManyActions)
+        );
+        assert_eq!(
+            plan_grid_with_text_question(
+                nine,
+                PanelState::Ready,
+                (360, plan.min_window_height - 1),
+                18
+            ),
+            Err(GridFallback::TooShort)
+        );
     }
 
     #[test]
@@ -977,25 +1189,46 @@ mod tests {
             has_status: false,
             has_translation: false,
         };
-        assert_eq!(plan_grid(input, PanelState::Unavailable, (360, 560), 16),
-            Err(GridFallback::SelectionUnavailable));
-        assert_eq!(plan_grid(input, PanelState::NoInput, (360, 560), 0),
-            Err(GridFallback::FontUnmeasured));
+        assert_eq!(
+            plan_grid(input, PanelState::Unavailable, (360, 560), 16),
+            Err(GridFallback::SelectionUnavailable)
+        );
+        assert_eq!(
+            plan_grid(input, PanelState::NoInput, (360, 560), 0),
+            Err(GridFallback::FontUnmeasured)
+        );
         let compact = plan_grid(input, PanelState::Ready, (360, 560), 16).unwrap();
         let large = plan_grid(input, PanelState::Ready, (360, 560), 24).unwrap();
         assert_eq!(large.min_window_height - compact.min_window_height, 32);
-        assert_eq!(plan_grid(input, PanelState::Ready, (360, compact.min_window_height), 24),
-            Err(GridFallback::TooShort));
+        assert_eq!(
+            plan_grid(
+                input,
+                PanelState::Ready,
+                (360, compact.min_window_height),
+                24
+            ),
+            Err(GridFallback::TooShort)
+        );
     }
 
     #[test]
     fn inline_translation_preserves_the_existing_action_rows() {
         let input = PanelLayoutInput {
-            dpi: 144, item_count: 4, has_hint: false, has_copy: true,
-            has_status: true, has_translation: true,
+            dpi: 144,
+            item_count: 4,
+            has_hint: false,
+            has_copy: true,
+            has_status: true,
+            has_translation: true,
         };
         let translated = compute_layout(input, None);
-        let normal = compute_layout(PanelLayoutInput { has_translation: false, ..input }, None);
+        let normal = compute_layout(
+            PanelLayoutInput {
+                has_translation: false,
+                ..input
+            },
+            None,
+        );
         assert_eq!(translated.list.width, normal.list.width);
         assert_eq!(translated.list.height, normal.list.height);
         assert_eq!(translated.copy.width, normal.copy.width);
@@ -1007,7 +1240,10 @@ mod tests {
 
         let compact = compute_layout(input, Some((normal.client_width, normal.client_height)));
         assert!(compact.list.height >= normal.row_height);
-        assert!(compact.translation.height == 0 || compact.translation.bottom() <= compact.client_height);
+        assert!(
+            compact.translation.height == 0
+                || compact.translation.bottom() <= compact.client_height
+        );
     }
 
     #[test]
@@ -1090,8 +1326,12 @@ mod tests {
                 }
 
                 // Re-running with explicit GetClientRect dimensions must reproduce exact coordinates.
-                let from_client = compute_layout(input, Some((layout.client_width, layout.client_height)));
-                assert_eq!(layout, from_client, "dpi={dpi} {name}: preferred vs explicit client mismatch");
+                let from_client =
+                    compute_layout(input, Some((layout.client_width, layout.client_height)));
+                assert_eq!(
+                    layout, from_client,
+                    "dpi={dpi} {name}: preferred vs explicit client mismatch"
+                );
             }
 
             let l_nomatch = compute_layout(no_match, None);
@@ -1100,23 +1340,61 @@ mod tests {
             let l_unavail = compute_layout(unavailable, None);
             let l_six = compute_layout(long_six, None);
             let l_twelve = compute_layout(long_twelve, None);
-            let l_status = compute_layout(PanelLayoutInput { has_status: true, ..ready_text }, None);
-            let text_no_match = PanelLayoutInput { has_copy: true, ..no_match };
-            assert_valid_layout(text_no_match, compute_layout(text_no_match, None), false, "text without matches");
+            let l_status = compute_layout(
+                PanelLayoutInput {
+                    has_status: true,
+                    ..ready_text
+                },
+                None,
+            );
+            let text_no_match = PanelLayoutInput {
+                has_copy: true,
+                ..no_match
+            };
+            assert_valid_layout(
+                text_no_match,
+                compute_layout(text_no_match, None),
+                false,
+                "text without matches",
+            );
 
             // Shrink-to-content monotonicity and 6-row visible cap.
-            assert!(l_nomatch.window_height < l_short.window_height, "dpi={dpi}: no-match must be shorter than 3 rows");
-            assert!(l_short.window_height < l_text.window_height, "dpi={dpi}: 3 rows must be shorter than 4 rows");
+            assert!(
+                l_nomatch.window_height < l_short.window_height,
+                "dpi={dpi}: no-match must be shorter than 3 rows"
+            );
+            assert!(
+                l_short.window_height < l_text.window_height,
+                "dpi={dpi}: 3 rows must be shorter than 4 rows"
+            );
             assert!(l_unavail.hint.height > 0 && l_unavail.list.height == 0);
-            assert!(l_text.window_height < l_status.window_height, "dpi={dpi}: collapsed empty status saves vertical space");
-            assert!(l_text.window_height < l_six.window_height, "dpi={dpi}: 6 rows taller than 4 rows");
-            assert_eq!(l_six.window_height, l_twelve.window_height, "dpi={dpi}: long list caps visible height at 6 rows");
+            assert!(
+                l_text.window_height < l_status.window_height,
+                "dpi={dpi}: collapsed empty status saves vertical space"
+            );
+            assert!(
+                l_text.window_height < l_six.window_height,
+                "dpi={dpi}: 6 rows taller than 4 rows"
+            );
+            assert_eq!(
+                l_six.window_height, l_twelve.window_height,
+                "dpi={dpi}: long list caps visible height at 6 rows"
+            );
             assert_eq!(l_twelve.visible_rows, PANEL_MAX_VISIBLE_ROWS);
 
             // Narrow minimum track width & slightly clamped height must still keep controls non-overlapping.
-            let narrow = compute_layout(unavailable, Some((min_track_w - 2, l_unavail.client_height - 2)));
-            assert_valid_layout(unavailable, narrow, true, &format!("dpi={dpi}:narrow_clamped"));
-            let narrow_actions = compute_layout(ready_text, Some((min_track_w - 2, l_text.client_height)));
+            let narrow = compute_layout(
+                unavailable,
+                Some((min_track_w - 2, l_unavail.client_height - 2)),
+            );
+            assert_valid_layout(
+                unavailable,
+                narrow,
+                true,
+                &format!("dpi={dpi}:narrow_clamped"),
+            );
+            let narrow_actions =
+                compute_layout(ready_text, Some((min_track_w - 2, l_text.client_height)));
             assert_valid_layout(ready_text, narrow_actions, false, "narrow copy and pin");
             assert_eq!(narrow_actions.copy.width, l_text.copy.width);
             assert!(narrow_actions.pin.width >= 64 * dpi as i32 / 96);
@@ -1134,10 +1412,18 @@ mod tests {
             has_status: true,
             has_translation: false,
         };
-        let l150 = compute_layout(exact_150, Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)));
+        let l150 = compute_layout(
+            exact_150,
+            Some((PANEL_OUTER_WIDTH_DIP * 144 / 96 - PANEL_BORDER_PX * 2, 225)),
+        );
         assert_valid_layout(exact_150, l150, true, "dpi=144:225px");
         assert_eq!(l150.row_height, PANEL_ROW_HEIGHT_DIP * 144 / 96);
-        assert!(l150.list.height >= l150.row_height, "150% 225px list={} < row={}", l150.list.height, l150.row_height);
+        assert!(
+            l150.list.height >= l150.row_height,
+            "150% 225px list={} < row={}",
+            l150.list.height,
+            l150.row_height
+        );
         assert!(l150.pin.bottom() <= 225);
 
         for dpi in [96u32, 120, 144, 192] {
@@ -1162,8 +1448,10 @@ mod tests {
                     layout.row_height
                 );
                 if dip_h >= 150 {
-                    assert!(layout.list.height >= layout.row_height,
-                        "dpi={dpi} {dip_h}dip: must keep one full action row");
+                    assert!(
+                        layout.list.height >= layout.row_height,
+                        "dpi={dpi} {dip_h}dip: must keep one full action row"
+                    );
                 }
             }
         }
@@ -1183,7 +1471,10 @@ mod tests {
             has_items: true,
         });
         assert_eq!(view.state, PanelState::Ready);
-        assert_eq!(view.title, format!("已选中 {} 个字符", code.chars().count()));
+        assert_eq!(
+            view.title,
+            format!("已选中 {} 个字符", code.chars().count())
+        );
         assert!(!view.title.contains("if ok") && !view.title.contains("run()"));
         assert!(view.show_copy_button);
 

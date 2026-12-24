@@ -6,11 +6,17 @@
 
 T1、T2 和 O1 的前次复核基线为 `23600d1`。本地基线 `2a10b17` 补了 v07 设置、结果菜单和主程序翻译连接，之后增加了超级面板自动翻译。下文保留早期托管 Windows 证据的提交范围。[Cargo 版本](../rust/Cargo.toml)仍为 `0.8.0-alpha.19`，试用时用包内短 SHA 区分构建。
 
+### T4/P4 当前进度
+
+本轮已完成 smoke 前置故障修复和回归。`host_foreground` 通过测试入口的前台授权解决，ordinary Anywhere 的 `panel_ready` 路径已能完成面板同帧重开与模型 admission，快捷指令 fixture 已覆盖成功、失败、两种入口和两种布局。`cargo fmt --check`、Release build 和 391 个 Rust 测试通过。
+
+ChatGPT Web 的真实输入框选区已经由 Tabbit 读到完整文本，`Ctrl+Alt+Q` 也能把 QingDock 置前。CUA 不能读取当前自绘 Win32 面板，回环翻译服务没有收到请求，所以当前证据证明了浏览器选区和热键到达，尚未证明选区捕获、面板显示和自动翻译结果的完整闭环。完整 smoke 仍有其他旧场景失败，T4 保持进行中。
+
 | 用户能做什么 | 代码已有的能力 | 还差什么 |
 | --- | --- | --- |
 | 搜索并打开目标 · L1/L3 | 开始菜单和[本地启动](../rust/src/local_launch.rs)，名称、缩写、拼音、双拼，[固定与最近使用](../rust/src/launcher_history.rs)，列表和聚合，收起后续搜 | 实机核对干净配置下的启动、中文输入、同名目标、跨屏重唤和搜索响应 |
-| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs)、[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)。[首页粘贴](../rust/src/host_clipboard.rs)支持显式粘贴，拒收不完整文件组 | 先复现用户报告的 ChatGPT Web 取词失败（P4）。真实 Explorer 标签、物理首击、切窗时晚回包和图像返回分项验证 |
-| 内置翻译 | 已有首页 `>fy`、面板手动翻译、[主程序连接与译向设置](../rust/src/settings_ui.rs)，以及依据有效选区展示的自动翻译条 | **划词自动翻译待实机验收。** 核对单词、缩写、整句、网址、空选区，以及切换选区或切窗时旧译文清理。远程外发授权绑定到具体连接。[通过条件](implementation-plan.md#超级面板自动翻译验收) |
+| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs) 已增加 IA2 服务接口优先查询和兼容回退，smoke 的前台、面板和重开路径已回归。[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)和[首页粘贴](../rust/src/host_clipboard.rs)保持既有边界 | ChatGPT Web 输入框选区已确认能被浏览器侧选中，真实面板仍缺可观察的捕获结果。继续验证正文、输入框、物理首击、窗外点击、切窗晚回包和真实 Explorer 标签 |
+| 内置翻译 | 已有首页 `>fy`、面板手动翻译、[主程序连接与译向设置](../rust/src/settings_ui.rs)，以及依据有效选区展示的自动翻译条。smoke 的自动 Pick 展示路径有合成证据 | **划词自动翻译待实机验收。** 当前回环服务未观察到 ChatGPT Web 选区请求。核对单词、缩写、整句、网址、空选区，以及切换选区或切窗时旧译文清理。远程外发授权绑定到具体连接。[通过条件](implementation-plan.md#超级面板自动翻译验收) |
 | 界面、自定义与状态恢复 · v08 | 已有浅深主题、原生列表／聚合、字体设置、本地启动与结果菜单 | **按 Win32 基线推进 v08。** 验首页、超级面板和主页内设置的入口、布局和反馈。补齐或验证字体更换、图标和窗口尺寸自定义及重启记忆。[逐项验收](implementation-plan.md#v08-uiux-验收清单) |
 | 快捷指令 · L4/Q1 | [首页用法提示](../rust/src/app.rs)显示选中指令的输入范围与确认策略，另有[设置试匹配](../rust/src/settings_ui.rs)、[工作台](../rust/src/quick_workbench.rs)和[输出](../rust/src/quick_output.rs) | T1 和已实现的[草稿样本试运行](plugins/quick-commands-spec.md#文字样本试运行)待插件阶段做实机验收 |
 | AI Anywhere · A1/M1 | [设置试配](../rust/src/settings_ui.rs)可在保存前检查双入口、实际传入范围、模式和目标。已有[文字预设](../rust/src/anywhere_integration.rs)、[独立草稿窗口](../rust/src/anywhere_question_window.rs)、直发和图文路径 | T2 待插件阶段验实机输入、选区和同机性能，真实连接单列 |

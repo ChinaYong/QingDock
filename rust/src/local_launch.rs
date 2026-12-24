@@ -4,7 +4,10 @@
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{fmt, path::{Path, PathBuf}};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 pub const MAX_LOCAL_ENTRIES: usize = 128;
 pub const MAX_LOCAL_LABEL_BYTES: usize = 240;
@@ -26,41 +29,65 @@ impl LocalLaunchEntry {
     ) -> Result<Self, LocalLaunchError> {
         let label = label.into();
         let label = label.trim();
-        if label.is_empty() || label.len() > MAX_LOCAL_LABEL_BYTES || label.chars().any(char::is_control) {
+        if label.is_empty()
+            || label.len() > MAX_LOCAL_LABEL_BYTES
+            || label.chars().any(char::is_control)
+        {
             return Err(LocalLaunchError::InvalidLabel);
         }
         let path = normalized_path(&path.into())?;
-        Ok(Self { label: label.to_owned(), path })
+        Ok(Self {
+            label: label.to_owned(),
+            path,
+        })
     }
 
     /// The Settings editor may leave the display name blank. Persisted
     /// entries still always have a valid name; this isn't a JSON fallback.
     #[cfg(any(windows, test))]
     pub(crate) fn from_editor(
-        label: &str, path: &Path, is_plain_file: impl FnOnce(&Path) -> bool,
+        label: &str,
+        path: &Path,
+        is_plain_file: impl FnOnce(&Path) -> bool,
     ) -> Result<Self, LocalLaunchError> {
         if !label.trim().is_empty() {
             return Self::new(label, path);
         }
         let path = normalized_path(path)?;
         let text = path.to_str().expect("validated Unicode path");
-        let leaf = text.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(text);
+        let leaf = text
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(text);
         // Folders can end in .exe or .lnk as well. Strip only for a
         // confirmed local file, never from an unknown or inaccessible item.
-        let name = executable_stem(leaf).filter(|_| is_plain_file(&path)).unwrap_or(leaf);
+        let name = executable_stem(leaf)
+            .filter(|_| is_plain_file(&path))
+            .unwrap_or(leaf);
         let mut end = name.len().min(MAX_LOCAL_LABEL_BYTES);
-        while !name.is_char_boundary(end) { end -= 1; }
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
         Self::new(&name[..end], &path)
     }
 
-    pub fn label(&self) -> &str { &self.label }
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
     /// Alternate name for the existing app-search index. No directory name,
     /// drive letter or full path is folded into the alias.
     pub fn search_alias(&self) -> Option<&str> {
-        let leaf = self.path_text().rsplit('\\').next().filter(|s| !s.is_empty())?;
+        let leaf = self
+            .path_text()
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())?;
         Some(executable_stem(leaf).unwrap_or(leaf))
     }
 
@@ -72,7 +99,8 @@ impl LocalLaunchEntry {
 
 fn executable_stem(leaf: &str) -> Option<&str> {
     let (stem, ext) = leaf.rsplit_once('.')?;
-    (!stem.is_empty() && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))).then_some(stem)
+    (!stem.is_empty() && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")))
+        .then_some(stem)
 }
 
 impl fmt::Debug for LocalLaunchEntry {
@@ -86,10 +114,15 @@ impl fmt::Debug for LocalLaunchEntry {
 
 impl<'de> Deserialize<'de> for LocalLaunchEntry {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase", deny_unknown_fields)]
-        struct Wire { label: String, path: PathBuf }
+        struct Wire {
+            label: String,
+            path: PathBuf,
+        }
         let Wire { label, path } = Wire::deserialize(deserializer)?;
         Self::new(label, path).map_err(de::Error::custom)
     }
@@ -111,11 +144,17 @@ impl LocalLaunchEntries {
         Ok(out)
     }
 
-    pub fn as_slice(&self) -> &[LocalLaunchEntry] { &self.0 }
+    pub fn as_slice(&self) -> &[LocalLaunchEntry] {
+        &self.0
+    }
 
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 
-    pub fn len(&self) -> usize { self.0.len() }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
 
     #[cfg(windows)]
     pub(crate) fn with_added(
@@ -197,8 +236,13 @@ impl LocalLaunchEntries {
     }
 
     fn check_total(&self, added: &str, replacing: Option<usize>) -> Result<(), LocalLaunchError> {
-        let bytes = self.0.iter().enumerate().filter(|(i, _)| Some(*i) != replacing)
-            .map(|(_, e)| e.path_text().len()).sum::<usize>();
+        let bytes = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != replacing)
+            .map(|(_, e)| e.path_text().len())
+            .sum::<usize>();
         if bytes + added.len() > MAX_LOCAL_TOTAL_PATH_BYTES {
             return Err(LocalLaunchError::TotalPathsTooLarge);
         }
@@ -210,13 +254,17 @@ impl LocalLaunchEntries {
         // case-insensitively. This does not identify symlinks, short aliases,
         // mount points or case-sensitive directories on a volume.
         let key = path.to_lowercase();
-        self.0.iter().position(|e| e.path_text().to_lowercase() == key)
+        self.0
+            .iter()
+            .position(|e| e.path_text().to_lowercase() == key)
     }
 }
 
 impl<'de> Deserialize<'de> for LocalLaunchEntries {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         struct EntriesVisitor;
         impl<'de> Visitor<'de> for EntriesVisitor {
             type Value = LocalLaunchEntries;
@@ -224,7 +272,9 @@ impl<'de> Deserialize<'de> for LocalLaunchEntries {
                 f.write_str("a bounded array of local launcher shortcuts")
             }
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where A: SeqAccess<'de> {
+            where
+                A: SeqAccess<'de>,
+            {
                 if seq.size_hint().is_some_and(|len| len > MAX_LOCAL_ENTRIES) {
                     return Err(de::Error::custom(LocalLaunchError::TooManyEntries));
                 }
@@ -249,7 +299,9 @@ fn normalized_path(path: &Path) -> Result<PathBuf, LocalLaunchError> {
         return Err(LocalLaunchError::PathTooLong);
     }
     let bytes = raw.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':'
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
         || !matches!(bytes[2], b'\\' | b'/')
     {
         return Err(LocalLaunchError::InvalidPath);
@@ -258,22 +310,41 @@ fn normalized_path(path: &Path) -> Result<PathBuf, LocalLaunchError> {
     out.push(bytes[0].to_ascii_uppercase() as char);
     out.push_str(":\\");
     for component in raw[3..].split(['\\', '/']).filter(|c| !c.is_empty()) {
-        if component.ends_with(['.', ' ']) || reserved_component(component)
-            || component.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        if component.ends_with(['.', ' '])
+            || reserved_component(component)
+            || component
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         {
             return Err(LocalLaunchError::InvalidPath);
         }
-        if out.len() > 3 { out.push('\\'); }
+        if out.len() > 3 {
+            out.push('\\');
+        }
         out.push_str(component);
     }
     Ok(PathBuf::from(out))
 }
 
 fn reserved_component(component: &str) -> bool {
-    let base = component.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
-    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
-        || base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"))
-            .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +363,9 @@ impl fmt::Display for LocalLaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidLabel => "请输入有效名称（最多 240 UTF-8 字节）。",
-            Self::InvalidPath => "请输入正常的盘符绝对路径，不能使用网络路径、设备路径、上级路径或特殊字符。",
+            Self::InvalidPath => {
+                "请输入正常的盘符绝对路径，不能使用网络路径、设备路径、上级路径或特殊字符。"
+            }
             Self::PathTooLong => "自定义入口路径过长。",
             Self::TooManyEntries => "最多保存 128 个自定义入口。",
             Self::DuplicatePath => "自定义入口列表包含重复路径。",
@@ -325,22 +398,39 @@ mod tests {
             let candidate = LocalLaunchEntry::from_editor(" ", Path::new(raw), |_| file).unwrap();
             assert_eq!(candidate.label(), expected);
         }
-        let candidate = LocalLaunchEntry::from_editor(" 自定义名称 ", Path::new(r"D:\Tools\test.exe"),
-            |_| panic!("an explicit name needs no filesystem check")).unwrap();
+        let candidate = LocalLaunchEntry::from_editor(
+            " 自定义名称 ",
+            Path::new(r"D:\Tools\test.exe"),
+            |_| panic!("an explicit name needs no filesystem check"),
+        )
+        .unwrap();
         assert_eq!(candidate.label(), "自定义名称");
         let long_path = format!(r"D:\Tools\{}", "文".repeat(81));
-        let candidate = LocalLaunchEntry::from_editor("", Path::new(&long_path), |_| false).unwrap();
+        let candidate =
+            LocalLaunchEntry::from_editor("", Path::new(&long_path), |_| false).unwrap();
         assert_eq!(candidate.label(), "文".repeat(80));
         assert_eq!(candidate.path(), Path::new(&long_path));
-        assert_eq!(LocalLaunchEntry::from_editor("", Path::new(r"\\test.invalid\share\test.exe"),
-            |_| panic!("an invalid path must not be probed")), Err(LocalLaunchError::InvalidPath));
-        assert!(LocalLaunchEntries::parse_json(r#"[{"Label":"","Path":"D:\\Tools\\test.exe"}]"#).is_err());
+        assert_eq!(
+            LocalLaunchEntry::from_editor(
+                "",
+                Path::new(r"\\test.invalid\share\test.exe"),
+                |_| panic!("an invalid path must not be probed")
+            ),
+            Err(LocalLaunchError::InvalidPath)
+        );
+        assert!(
+            LocalLaunchEntries::parse_json(r#"[{"Label":"","Path":"D:\\Tools\\test.exe"}]"#)
+                .is_err()
+        );
     }
 
     #[test]
     fn accepts_unicode_program_shortcut_document_folder_and_drive_root_without_reading() {
         for (path, expect) in [
-            (r"c:/不存在/Visual Studio Code.exe", r"C:\不存在\Visual Studio Code.exe"),
+            (
+                r"c:/不存在/Visual Studio Code.exe",
+                r"C:\不存在\Visual Studio Code.exe",
+            ),
             (r"D:\新建\\项目 快捷方式.LNK", r"D:\新建\项目 快捷方式.LNK"),
             (r"E:\发票.pdf", r"E:\发票.pdf"),
             (r"f:/资料/", r"F:\资料"),
@@ -355,18 +445,48 @@ mod tests {
     #[test]
     fn rejects_relative_unc_devices_traversal_and_windows_unsafe_aliases() {
         for path in [
-            "app.exe", "", r"C:x.exe", r"\x.exe", "/x.exe", r"\\host\share\app.exe",
-            r"//host/share/app.exe", r"\\?\C:\app.exe", r"\\.\C:\app.exe",
-            r"\??\C:\app.exe", r"C:\..\app.exe", r"C:\.\app.exe", r"C:\app.exe:secret",
-            r"C:\dir.\app.exe", r"C:\dir \app.exe", r"C:\a?pp.exe", r"C:\CON.txt",
-            r"C:\NUL .txt", r"C:\Aux", r"C:\LPT²", r"C:\COM9.exe", r"C:\CONIN$.exe",
+            "app.exe",
+            "",
+            r"C:x.exe",
+            r"\x.exe",
+            "/x.exe",
+            r"\\host\share\app.exe",
+            r"//host/share/app.exe",
+            r"\\?\C:\app.exe",
+            r"\\.\C:\app.exe",
+            r"\??\C:\app.exe",
+            r"C:\..\app.exe",
+            r"C:\.\app.exe",
+            r"C:\app.exe:secret",
+            r"C:\dir.\app.exe",
+            r"C:\dir \app.exe",
+            r"C:\a?pp.exe",
+            r"C:\CON.txt",
+            r"C:\NUL .txt",
+            r"C:\Aux",
+            r"C:\LPT²",
+            r"C:\COM9.exe",
+            r"C:\CONIN$.exe",
             "C:\\bad\0name",
         ] {
-            assert_eq!(LocalLaunchEntry::new("Label", path), Err(LocalLaunchError::InvalidPath), "{path:?}");
+            assert_eq!(
+                LocalLaunchEntry::new("Label", path),
+                Err(LocalLaunchError::InvalidPath),
+                "{path:?}"
+            );
         }
-        assert_eq!(LocalLaunchEntry::new("", r"C:\test"), Err(LocalLaunchError::InvalidLabel));
-        assert_eq!(LocalLaunchEntry::new("bad\nname", r"C:\test"), Err(LocalLaunchError::InvalidLabel));
-        assert_eq!(LocalLaunchEntry::new("x".repeat(MAX_LOCAL_LABEL_BYTES + 1), r"C:\test"), Err(LocalLaunchError::InvalidLabel));
+        assert_eq!(
+            LocalLaunchEntry::new("", r"C:\test"),
+            Err(LocalLaunchError::InvalidLabel)
+        );
+        assert_eq!(
+            LocalLaunchEntry::new("bad\nname", r"C:\test"),
+            Err(LocalLaunchError::InvalidLabel)
+        );
+        assert_eq!(
+            LocalLaunchEntry::new("x".repeat(MAX_LOCAL_LABEL_BYTES + 1), r"C:\test"),
+            Err(LocalLaunchError::InvalidLabel)
+        );
         assert_eq!(
             LocalLaunchEntry::new("Large", format!(r"C:\{}", "x".repeat(MAX_LOCAL_PATH_BYTES))),
             Err(LocalLaunchError::PathTooLong)
@@ -377,8 +497,13 @@ mod tests {
     fn lexically_equivalent_upsert_replaces_in_place_and_removal_is_staged() {
         let mut values = LocalLaunchEntries::default();
         assert_eq!(values.upsert(entry("First", r"C:\Foo\App.exe")).unwrap(), 0);
-        assert_eq!(values.upsert(entry("Second", r"C:\other app.exe")).unwrap(), 1);
-        let changed = values.with_upserted(entry("Updated", r"c:/foo/APP.EXE/")).unwrap();
+        assert_eq!(
+            values.upsert(entry("Second", r"C:\other app.exe")).unwrap(),
+            1
+        );
+        let changed = values
+            .with_upserted(entry("Updated", r"c:/foo/APP.EXE/"))
+            .unwrap();
         assert_eq!(values.as_slice()[0].label(), "First");
         assert_eq!(changed.as_slice()[0].label(), "Updated");
         assert_eq!(changed.as_slice()[1].label(), "Second");
@@ -401,29 +526,59 @@ mod tests {
         assert_eq!(value.search_alias(), Some("Visual Studio Code"));
         assert_eq!(entry("Folder", r"C:\测试").search_alias(), Some("测试"));
         assert_eq!(entry("Drive", r"C:\").search_alias(), None);
-        assert_eq!(LocalLaunchEntries::parse_json(&entries.write_json().unwrap()).unwrap(), entries);
+        assert_eq!(
+            LocalLaunchEntries::parse_json(&entries.write_json().unwrap()).unwrap(),
+            entries
+        );
         assert!(serde_json::from_str::<LocalLaunchEntries>(
             r#"[{"Label":"one","Path":"c:/App.exe"},{"Label":"two","Path":"C:\\APP.exe"}]"#
-        ).is_err());
-        assert!(serde_json::from_str::<LocalLaunchEntries>(r#"[{"Label":"one","Path":"x.exe"}]"#).is_err());
-        assert!(serde_json::from_str::<LocalLaunchEntry>(r#"{"Label":"one","Path":"c:/x","Elevated":true}"#).is_err());
+        )
+        .is_err());
+        assert!(
+            serde_json::from_str::<LocalLaunchEntries>(r#"[{"Label":"one","Path":"x.exe"}]"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<LocalLaunchEntry>(
+            r#"{"Label":"one","Path":"c:/x","Elevated":true}"#
+        )
+        .is_err());
         assert!(serde_json::from_str::<LocalLaunchEntries>("null").is_err());
     }
 
     #[test]
     fn size_failure_does_not_change_existing_values() {
-        let rows = (0..MAX_LOCAL_ENTRIES).map(|i| entry("App", &format!("c:/Apps/App{i}.exe"))).collect();
+        let rows = (0..MAX_LOCAL_ENTRIES)
+            .map(|i| entry("App", &format!("c:/Apps/App{i}.exe")))
+            .collect();
         let mut full = LocalLaunchEntries::new(rows).unwrap();
         let before = full.clone();
-        assert_eq!(full.upsert(entry("More", "c:/Apps/more.exe")), Err(LocalLaunchError::TooManyEntries));
+        assert_eq!(
+            full.upsert(entry("More", "c:/Apps/more.exe")),
+            Err(LocalLaunchError::TooManyEntries)
+        );
         assert_eq!(full, before);
         assert!(full.upsert(entry("Renamed", "c:/APPS/app0.exe")).is_ok());
-        let too_many = (0..=MAX_LOCAL_ENTRIES).map(|i| serde_json::json!({
-            "Label": "App", "Path": format!("C:/Apps/App{i}.exe"),
-        })).collect::<Vec<_>>();
-        assert!(serde_json::from_value::<LocalLaunchEntries>(serde_json::Value::Array(too_many)).is_err());
-        assert_eq!(LocalLaunchEntries::parse_json(&" ".repeat(MAX_LOCAL_JSON_BYTES + 1)), Err(LocalLaunchError::JsonTooLarge));
-        let rows = (0..40).map(|i| entry("Long", &format!("c:/{}-{i}", "x".repeat(3600)))).collect();
-        assert_eq!(LocalLaunchEntries::new(rows), Err(LocalLaunchError::TotalPathsTooLarge));
+        let too_many = (0..=MAX_LOCAL_ENTRIES)
+            .map(|i| {
+                serde_json::json!({
+                    "Label": "App", "Path": format!("C:/Apps/App{i}.exe"),
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            serde_json::from_value::<LocalLaunchEntries>(serde_json::Value::Array(too_many))
+                .is_err()
+        );
+        assert_eq!(
+            LocalLaunchEntries::parse_json(&" ".repeat(MAX_LOCAL_JSON_BYTES + 1)),
+            Err(LocalLaunchError::JsonTooLarge)
+        );
+        let rows = (0..40)
+            .map(|i| entry("Long", &format!("c:/{}-{i}", "x".repeat(3600))))
+            .collect();
+        assert_eq!(
+            LocalLaunchEntries::new(rows),
+            Err(LocalLaunchError::TotalPathsTooLarge)
+        );
     }
 }
