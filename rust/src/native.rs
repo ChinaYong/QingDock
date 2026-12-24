@@ -1636,13 +1636,19 @@ struct Ia2TextVtable {
     text: unsafe extern "system" fn(Ia2This, i32, i32, *mut BSTR) -> HRESULT,
 }
 
-fn ia2_has_fallback(document: bool, native_focus_matches: bool, selected: &Selection) -> bool {
-    document
+fn ia2_has_fallback(boundary: bool, native_focus_matches: bool, selected: &Selection) -> bool {
+    boundary
         && native_focus_matches
         && matches!(
             selected,
             Selection::Unsupported | Selection::RangeUnavailable
         )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ia2BoundaryKind {
+    Edit,
+    Document,
 }
 
 fn ia2_range_len(start: i32, end: i32) -> Option<usize> {
@@ -1686,7 +1692,8 @@ struct Ia2Capture<'a> {
     source: HWND,
     native_focus: HWND,
     uia_focus: &'a IUIAutomationElement,
-    document: &'a IUIAutomationElement,
+    boundary: &'a IUIAutomationElement,
+    boundary_kind: Ia2BoundaryKind,
     deadline: Instant,
 }
 
@@ -1711,36 +1718,47 @@ impl Ia2Capture<'_> {
         .then_some(focus)
     }
 
-    unsafe fn current_document(&self) -> Option<()> {
+    unsafe fn current_boundary(&self) -> Option<()> {
         let focus = self.current_focus()?;
-        // Re-attest the actual text boundary; a same-window but different
-        // document is not sufficient. Password checks are part of focused_path.
+        // Re-attest the actual text boundary. A same-window but different
+        // document or editor is not sufficient. Password checks are part of
+        // focused_path.
         let (path, nearest) =
             focused_path(self.automation, self.source, &focus, Some(self.deadline)).ok()?;
         if nearest != self.native_focus {
             return None;
         }
+        let expected_role = match self.boundary_kind {
+            Ia2BoundaryKind::Edit => UIA_EditControlTypeId,
+            Ia2BoundaryKind::Document => UIA_DocumentControlTypeId,
+        };
+        let mut same_boundary = false;
         for element in &path {
             if !self.within_budget() {
                 return None;
             }
             let role = element.CurrentControlType().ok()?;
-            if role == UIA_EditControlTypeId {
+            // A document IA2 object can cover the page around a focused
+            // contenteditable control. Keep the old document guard, then use
+            // the edit boundary for Chromium composers where the document
+            // object does not expose the active range.
+            if self.boundary_kind == Ia2BoundaryKind::Document && role == UIA_EditControlTypeId {
                 return None;
             }
-            if role == UIA_DocumentControlTypeId {
-                return (self.within_budget()
-                    && self
-                        .automation
-                        .CompareElements(self.document, element)
-                        .ok()?
-                        .as_bool()
-                    && self.within_budget()
-                    && same_capture_focus(self.source, self.native_focus))
-                .then_some(());
+            if role == expected_role
+                && self
+                    .automation
+                    .CompareElements(self.boundary, element)
+                    .ok()?
+                    .as_bool()
+            {
+                same_boundary = true;
             }
         }
-        None
+        (same_boundary
+            && self.within_budget()
+            && same_capture_focus(self.source, self.native_focus))
+        .then_some(())
     }
 
     unsafe fn read(&self) -> Result<String, DocumentReadIssue> {
@@ -1750,7 +1768,7 @@ impl Ia2Capture<'_> {
         let check_budget = || self.within_budget().then_some(()).ok_or(BudgetEnded);
         self.current_focus().ok_or(FocusUnverified)?;
         let legacy: IUIAutomationLegacyIAccessiblePattern = self
-            .document
+            .boundary
             .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
             .map_err(|_| InterfaceUnavailable)?;
         // Nonzero child IDs can name a different object represented by this MSAA server.
@@ -1775,7 +1793,7 @@ impl Ia2Capture<'_> {
         let text: Ia2Text = object.cast().map_err(|_| InterfaceUnavailable)?;
         check_budget()?;
         let (start, end) = text.single_range(self.deadline).ok_or(RangeUnverified)?;
-        self.current_document().ok_or(FocusUnverified)?;
+        self.current_boundary().ok_or(FocusUnverified)?;
         let mut selected = BSTR::new();
         if (text.vtable().text)(text.as_raw(), start, end, &mut selected).0 != 0 {
             return Err(RangeUnverified);
@@ -1785,7 +1803,7 @@ impl Ia2Capture<'_> {
         if text.single_range(self.deadline) != Some((start, end)) {
             return Err(RangeUnverified);
         }
-        self.current_document().ok_or(FocusUnverified)?;
+        self.current_boundary().ok_or(FocusUnverified)?;
         Ok(result)
     }
 }
@@ -1824,6 +1842,7 @@ fn accessibility(
             if !same_capture_focus(source, native_focus) {
                 return Some(Selection::FocusUnverified);
             }
+            let mut edit = None;
             let mut document = None;
             let selected = scoped_text_selection(path.iter().map(|element| {
                 if Instant::now() >= deadline {
@@ -1838,30 +1857,48 @@ fn accessibility(
                 if role == UIA_DocumentControlTypeId {
                     document = Some(element);
                 }
+                if role == UIA_EditControlTypeId && edit.is_none() {
+                    edit = Some(element);
+                }
                 let at_text_boundary =
                     role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId;
                 (at_text_boundary, text_pattern_selection(element, trace))
             }));
-            if let Some((deadline, document)) = ia2_deadline.zip(document) {
+            if let Some(deadline) = ia2_deadline {
                 let native_focus_matches =
                     !native_focus.is_null() && nearest_window == native_focus;
-                if ia2_has_fallback(true, native_focus_matches, &selected) {
+                let mut ia2_error = None;
+                let mut boundaries = Vec::with_capacity(2);
+                if let Some(edit) = edit {
+                    boundaries.push((edit, Ia2BoundaryKind::Edit));
+                }
+                if let Some(document) = document {
+                    boundaries.push((document, Ia2BoundaryKind::Document));
+                }
+                for (boundary, boundary_kind) in boundaries {
+                    if !ia2_has_fallback(true, native_focus_matches, &selected) {
+                        break;
+                    }
                     let capture = Ia2Capture {
                         automation: &u,
                         source,
                         native_focus,
                         uia_focus: &focused,
-                        document,
+                        boundary,
+                        boundary_kind,
                         deadline,
                     };
                     // This exposes only an outcome of calls already made. Do
                     // not retry, inspect another document, or identify an app.
-                    return Some(match capture.read() {
-                        Ok(text) => Selection::Found(text),
-                        Err(DocumentReadIssue::BudgetEnded) => selected,
-                        Err(_) if !capture.within_budget() => selected,
-                        Err(issue) => Selection::DocumentUnreadable(issue),
-                    });
+                    match capture.read() {
+                        Ok(text) => return Some(Selection::Found(text)),
+                        Err(DocumentReadIssue::BudgetEnded) => return Some(selected),
+                        Err(_) if !capture.within_budget() => return Some(selected),
+                        Err(issue) => ia2_error = Some(issue),
+                    }
+                }
+                if let Some(issue) = ia2_error {
+                    return Some(Selection::DocumentUnreadable(issue));
                 }
                 if ia2_has_fallback(true, true, &selected) {
                     return Some(Selection::DocumentUnreadable(
