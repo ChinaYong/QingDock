@@ -10,13 +10,13 @@ T1、T2 和 O1 的前次复核基线为 `23600d1`。本地基线 `2a10b17` 补�
 
 本轮已完成 smoke 前置故障修复和回归。`host_foreground` 通过测试入口的前台授权解决，ordinary Anywhere 的 `panel_ready` 路径已能完成面板同帧重开与模型 admission，快捷指令 fixture 已覆盖成功、失败、两种入口和两种布局。`cargo fmt --check`、Release build 和 391 个 Rust 测试通过。
 
-ChatGPT Web 的输入框路径已完成一次真实闭环。Tabbit 读到完整选区，原生热键把 QingDock 置前，Pick 面板显示原文并通过本地回环连接得到 `你好，世界`。CUA 不能读取当前自绘 Win32 面板的 AX 树，因此面板结果以屏幕截图和回环请求记录核对。当前证据覆盖输入框和 AI 自动翻译，正文、物理侧键、其他引擎及失焦清理仍待验收。完整 `--smoke-test` 已返回 `EXIT=0`，T4 保持进行中。
+ChatGPT Web 输入框、Tabbit Chromium 正文合成页和记事本输入框均已完成一次真实取词闭环。三处都能取得完整英文选区并在本地回环连接展示 `你好，世界`。选区变更会更新请求，空选区回到快捷菜单，切换窗口后旧面板收起。CUA 不能读取当前自绘 Win32 面板的 AX 树，因此面板结果以屏幕截图和回环请求记录核对。物理侧键、真实 ChatGPT 正文、其他引擎及硬件相关行为仍待验收。完整 `--smoke-test` 已返回 `EXIT=0`，T4 保持进行中。
 
 | 用户能做什么 | 代码已有的能力 | 还差什么 |
 | --- | --- | --- |
 | 搜索并打开目标 · L1/L3 | 开始菜单和[本地启动](../rust/src/local_launch.rs)，名称、缩写、拼音、双拼，[固定与最近使用](../rust/src/launcher_history.rs)，列表和聚合，收起后续搜 | 实机核对干净配置下的启动、中文输入、同名目标、跨屏重唤和搜索响应 |
-| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs) 已增加 IA2 服务接口优先查询和兼容回退，smoke 的前台、面板和重开路径已回归。[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)和[首页粘贴](../rust/src/host_clipboard.rs)保持既有边界 | ChatGPT Web 输入框已完成一次真实选区捕获和面板展示。继续验证正文、物理首击、窗外点击、切窗晚回包和真实 Explorer 标签 |
-| 内置翻译 | 已有首页 `>fy`、面板手动翻译、[主程序连接与译向设置](../rust/src/settings_ui.rs)，以及依据有效选区展示的自动翻译条。ChatGPT Web 输入框已通过本地回环连接得到 `你好，世界` | **仍需扩展实机样本。** 核对单词、缩写、整句、网址、空选区，以及切换选区或切窗时旧译文清理。再分别验在线机翻、离线引擎和授权拒绝。远程外发授权绑定到具体连接。[通过条件](implementation-plan.md#超级面板自动翻译验收) |
+| 就地处理内容 · P1–P4/O1 | [前台取词](../rust/src/native.rs) 已增加 IA2 服务接口优先查询和兼容回退，smoke 的前台、面板和重开路径已回归。[Explorer 活动视图](../rust/src/explorer_selection.rs)、[整组选项](../rust/src/host_candidates.rs)和[首页粘贴](../rust/src/host_clipboard.rs)保持既有边界 | ChatGPT Web 输入框、Chromium 正文合成页和记事本均已完成一次真实选区捕获。物理首击、真实 ChatGPT 正文、窗外点击、切窗晚回包和真实 Explorer 标签交给后续实机验收 |
+| 内置翻译 | 已有首页 `>fy`、面板手动翻译、[主程序连接与译向设置](../rust/src/settings_ui.rs)，以及依据有效选区展示的自动翻译条。三类来源均通过本地回环连接得到 `你好，世界`，选区变更请求也已核对 | **仍需用户环境验收。** 在线机翻需要授权凭据，离线引擎需要语言包，物理侧键和真实 ChatGPT 正文需要用户设备操作。远程外发授权绑定到具体连接。[通过条件](implementation-plan.md#超级面板自动翻译验收) |
 | 界面、自定义与状态恢复 · v08 | 已有浅深主题、原生列表／聚合、字体设置、本地启动与结果菜单 | **按 Win32 基线推进 v08。** 验首页、超级面板和主页内设置的入口、布局和反馈。补齐或验证字体更换、图标和窗口尺寸自定义及重启记忆。[逐项验收](implementation-plan.md#v08-uiux-验收清单) |
 | 快捷指令 · L4/Q1 | [首页用法提示](../rust/src/app.rs)显示选中指令的输入范围与确认策略，另有[设置试匹配](../rust/src/settings_ui.rs)、[工作台](../rust/src/quick_workbench.rs)和[输出](../rust/src/quick_output.rs) | T1 和已实现的[草稿样本试运行](plugins/quick-commands-spec.md#文字样本试运行)待插件阶段做实机验收 |
 | AI Anywhere · A1/M1 | [设置试配](../rust/src/settings_ui.rs)可在保存前检查双入口、实际传入范围、模式和目标。已有[文字预设](../rust/src/anywhere_integration.rs)、[独立草稿窗口](../rust/src/anywhere_question_window.rs)、直发和图文路径 | T2 待插件阶段验实机输入、选区和同机性能，真实连接单列 |
