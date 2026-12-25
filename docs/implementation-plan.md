@@ -22,7 +22,9 @@
 - 已修复 smoke 的 `host_foreground`、`panel_ready` 和快捷指令 `command` 前置失败。smoke-only 前台授权只在测试入口生效，生产托盘和启动路径仍遵循 Windows 前台策略。
 - 快捷指令 fixture 使用临时 `.cmd` 包装脚本，成功码、失败码、Launcher、Selection 及两种布局均完成参数、输出、焦点、状态和历史核对。生产 PowerShell 执行策略没有改变。
 - ordinary Anywhere 已通过 fixture setup、面板同帧重开、模型 admission 和旧宿主状态保留检查。IA2 捕获优先查询 IA2 服务接口，并保留旧接口回退。
-- 纯 Rust 证据为 `cargo test --locked --manifest-path rust/Cargo.toml` 的 391 passed、0 failed、3 ignored。Release `--smoke-test` 已返回 `EXIT=0`，T4 仍需按验收契约扩展实机样本，不能仅凭 smoke 宣布全部完成。
+- 纯 Rust 证据为 `cargo test --locked --manifest-path rust/Cargo.toml` 的 396 passed、0 failed、3 ignored。Release smoke 已拆成 `--smoke-test` 确定性自动层、`--smoke-desktop` 桌面托管层和 `--smoke-manual` 人工验收清单，退出码只反映确定性自动层；T4 仍需按验收契约扩展实机样本，不能仅凭 smoke 宣布全部完成。
+- Pick 自动翻译的页面层已加入 `session + selection_revision + request_id` 票据、确定性资格规划器和重复完成回包保护。新选区会立即清除旧译文，App worker 回包必须匹配当前票据；网络、焦点和真实第三方应用仍由宿主适配与实机验收负责。
+- 本轮本机 Release 的确定性自动层仍有 Home 翻译线协议、插件导航和文本预设夹具失败。完整翻译打开属于桌面托管层，需用 `--smoke-desktop` 观察；其回执已完成 URL 排除、文本捕获、译文显示、完整翻译打开和选区替换清理。打开动作此前因后台观察线程复用取消令牌而被取消，现已隔离用户触发的选区复核令牌。
 - Tabbit 已确认 ChatGPT Web 输入框的完整选区文本。Chromium 正文合成页和记事本输入框也完成取词、Pick 面板展示和本地回环 AI 翻译，三次响应正文均为 `你好，世界`。切换选区会产生新的请求，空选区进入快捷菜单，切窗会收起旧面板。当前 CUA 无法接管 QingDock 自绘 Win32 窗口，面板以截图和回环请求记录核对。
 
 ### P4 留给用户的实机验收

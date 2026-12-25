@@ -114,7 +114,12 @@ Windows 使用 Rust stable（MSVC）及 C++ Build Tools。在仓库根目录运�
 cargo test --locked --manifest-path rust/Cargo.toml
 cargo build --locked --release --bins --examples --manifest-path rust/Cargo.toml
 $p = Start-Process .\rust\target\release\qingdock.exe -ArgumentList '--smoke-test' -Wait -PassThru
-if ($p.ExitCode -ne 0) { throw 'Win32 smoke test failed' }
+if ($p.ExitCode -ne 0) { throw 'deterministic smoke tier failed' }
+# Desktop-hosted smoke is reported separately and does not gate the exit code.
+Start-Process .\rust\target\release\qingdock.exe -ArgumentList '--smoke-desktop' -Wait
+.\rust\target\release\qingdock.exe --smoke-manual
 ```
+
+`--smoke-test` 会在 `QINGDOCK_CI_CAPTURE` 指定的 smoke 日志中分别记录确定性自动、桌面托管和人工验收三层。桌面层和人工层不改变进程退出码，前台、UIA、侧键、Explorer、第三方应用和混合 DPI 仍按验收契约单独记录。
 
 日常运行用同一 EXE（不传 `--smoke-test`）。Linux 上能运行的纯 Rust 测试不运行 Win32 GUI；交叉类型检查也不验证焦点或打包。[Windows 工作流](../.github/workflows/windows.yml)运行锁定测试、原生夹具、构建与[便携包校验](../tools/verify-portable.py)。验证要匹配同一提交和包内标识；普通 CI 不等于 Release。真实 Explorer、Tabbit、物理输入及同机比较分别记录在[验收契约](workflow-acceptance.md)与[路线图](roadmap.md)。

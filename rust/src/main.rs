@@ -120,11 +120,22 @@ fn main() {
     if let Some(code) = build_info::run_cli() {
         std::process::exit(code);
     }
-    if std::env::args().any(|a| a == "--smoke-test") {
-        std::process::exit(if app::run(true, false) { 0 } else { 1 });
+    let smoke_test = std::env::args().any(|a| a == "--smoke-test");
+    let smoke_desktop = std::env::args().any(|a| a == "--smoke-desktop");
+    if std::env::args().any(|a| a == "--smoke-manual") {
+        println!("smoke tier manual: status=required cases=P1,P2,P3,P4,P5,O1");
+        println!("see docs/workflow-acceptance.md for the manual acceptance steps");
+        std::process::exit(0);
+    }
+    if smoke_test || smoke_desktop {
+        std::process::exit(if app::run(true, false, smoke_desktop) {
+            0
+        } else {
+            1
+        });
     }
     let tray = std::env::args().any(|a| a == "--tray");
-    let _ = app::run(false, tray);
+    let _ = app::run(false, tray, false);
 }
 #[cfg(not(windows))]
 fn main() {

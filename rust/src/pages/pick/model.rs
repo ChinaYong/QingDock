@@ -1,5 +1,7 @@
 use crate::host_input::{HostInput, ShellItemKind};
 
+use super::translation::PickTranslationTicket;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PickSelectionModel {
     pub(crate) text: String,
@@ -17,9 +19,21 @@ pub(crate) struct PickCandidate {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PickTranslationModel {
     pub(crate) session: u64,
+    pub(crate) selection_revision: u64,
+    pub(crate) request_id: u64,
     pub(crate) text: String,
     pub(crate) status: String,
     pub(crate) complete: bool,
+}
+
+impl PickTranslationModel {
+    pub(crate) fn ticket(&self) -> PickTranslationTicket {
+        PickTranslationTicket {
+            session: self.session,
+            selection_revision: self.selection_revision,
+            request_id: self.request_id,
+        }
+    }
 }
 
 /// Semantic Pick data exposed to a renderer. Native handles and controls stay
