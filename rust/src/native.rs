@@ -1089,6 +1089,7 @@ enum Selection {
     Incomplete,
     FocusUnverified,
     DocumentUnreadable(DocumentReadIssue),
+    DocumentEmbeddedObject,
     TimedOut,
     Unknown,
     Busy,
@@ -1134,6 +1135,7 @@ fn selection_unavailable(selection: &Selection, fallback: bool) -> &'static str 
             DocumentReadIssue::EmbeddedObject => DOCUMENT_EMBEDDED_OBJECT,
             DocumentReadIssue::BudgetEnded => "读取选区超时。",
         },
+        Selection::DocumentEmbeddedObject => DOCUMENT_EMBEDDED_OBJECT,
         _ if fallback => "无法确认选区。未向原应用发送复制。",
         _ => "没有可读选区。",
     }
@@ -1198,7 +1200,8 @@ impl SmokeUiaOutcome {
             | Selection::FocusUnverified
             | Selection::RangeUnavailable
             | Selection::Incomplete
-            | Selection::DocumentUnreadable(_) => Self::Unknown,
+            | Selection::DocumentUnreadable(_)
+            | Selection::DocumentEmbeddedObject => Self::Unknown,
             Selection::Busy => Self::LeaseBusy,
         }
     }
@@ -1367,6 +1370,13 @@ fn bounded_uia_selection<T: std::ops::Deref<Target = [u16]>>(
         };
         remaining -= len;
         text.push_str(&decoded);
+    }
+    // Chromium triple-click across user-select:none controls can expose an
+    // overshot UIA range containing U+FFFC object placeholders and adjacent
+    // unselected UI text. Fail closed like exact_ia2_range_text instead of
+    // handing unverified text to actions.
+    if text.contains('\u{fffc}') {
+        return Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject);
     }
     match non_blank_selection(text) {
         Some(selected) => Selection::Found(selected),
@@ -1923,6 +1933,34 @@ fn accessibility(
                     });
                 return Some(bind_complete_empty(bound));
             }
+            if matches!(
+                selected,
+                Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)
+            ) {
+                let mut has_document = document.is_some();
+                if !has_document {
+                    for element in &path {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        if element.CurrentControlType().ok() == Some(UIA_DocumentControlTypeId) {
+                            has_document = true;
+                            break;
+                        }
+                    }
+                }
+                if has_document
+                    && Instant::now() < deadline
+                    && same_capture_focus(source, native_focus)
+                {
+                    SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
+                    let current = u.GetFocusedElement().ok()?;
+                    if !u.CompareElements(&focused, &current).ok()?.as_bool() {
+                        return None;
+                    }
+                    return Some(Selection::DocumentEmbeddedObject);
+                }
+            }
             if matches!(selected, Selection::Found(_)) {
                 SmokeUiaTrace::mark(trace, SmokeUiaStage::UiaFocusRecheck);
                 let current = u.GetFocusedElement().ok()?;
@@ -2198,6 +2236,83 @@ fn send_copy_to_edit(hwnd: HWND, cancel: &AtomicBool) -> Res<bool> {
     )
 }
 
+fn appcommand_copy_lparam() -> isize {
+    const APPCOMMAND_COPY: isize = 36;
+    APPCOMMAND_COPY << 16
+}
+
+fn send_appcommand_copy(source: HWND, cancel: &AtomicBool) -> Res<bool> {
+    // Recheck after inspecting clipboard contents and foreground focus.
+    selection_still_requested(cancel)?;
+    let mut result = 0;
+    // Target the verified foreground Document window with WM_APPCOMMAND(APPCOMMAND_COPY)
+    // instead of injecting a global Ctrl+C shortcut.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            source,
+            WM_APPCOMMAND,
+            source as usize,
+            appcommand_copy_lparam(),
+            SMTO_ABORTIFHUNG,
+            300,
+            &mut result,
+        )
+    };
+    Ok(sent != 0 && result != 0)
+}
+
+fn is_restorable_registered_clipboard_format(name: &str) -> bool {
+    matches!(
+        name,
+        "HTML Format" | "Chromium internal source RFH token" | "Chromium internal source URL"
+    )
+}
+
+fn clipboard_format_name(format: u32) -> Option<String> {
+    if format < 0xc000 {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClipboardFormatNameW(format, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 || len as usize >= buf.len() - 1 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn is_restorable_clipboard_format(format: u32, allow_browser_text_html: bool) -> bool {
+    matches!(format, 1 | 7 | 13 | 16)
+        || (allow_browser_text_html
+            && clipboard_format_name(format)
+                .as_deref()
+                .is_some_and(is_restorable_registered_clipboard_format))
+}
+
+unsafe fn save_restorable_clipboard(
+    owner: HWND,
+    allow_browser_text_html: bool,
+) -> Res<(Vec<(u32, Vec<u8>)>, u32)> {
+    const MAX_SAVED_FORMAT_BYTES: usize = 1_048_576;
+    const MAX_SAVED_TOTAL_BYTES: usize = 2_097_152;
+    let _c = clip(owner)?;
+    let mut prev = vec![];
+    let mut total = 0usize;
+    let mut f = EnumClipboardFormats(0);
+    while f != 0 {
+        if !is_restorable_clipboard_format(f, allow_browser_text_html) {
+            return Err("剪贴板含非纯文本，未自动覆盖。".into());
+        }
+        let data = read_format(f, MAX_SAVED_FORMAT_BYTES, false)?;
+        total = total.saturating_add(data.len());
+        if total > MAX_SAVED_TOTAL_BYTES {
+            return Err("剪贴板数据过大或无法安全保存。".into());
+        }
+        prev.push((f, data));
+        f = EnumClipboardFormats(f);
+    }
+    Ok((prev, GetClipboardSequenceNumber()))
+}
+
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
 static UIA_SELECTION_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
 const UIA_WAIT: Duration = Duration::from_millis(650);
@@ -2425,6 +2540,17 @@ fn selection_with_lease(
         // Do not turn a partially read group into a new object or an empty
         // selection by proceeding down the native edit fallback.
         Selection::Incomplete => return Err(selection_unavailable(&selected, fallback).into()),
+        Selection::DocumentEmbeddedObject => {
+            return clipboard_document_selection(
+                source,
+                focused,
+                owner,
+                fallback,
+                &selected,
+                cancel,
+                confirmed_empty,
+            );
+        }
         Selection::Empty
         | Selection::ConfirmedEmpty
         | Selection::Unsupported
@@ -2481,19 +2607,7 @@ fn clipboard_edit_selection(
         EditEvidence::Selected => {}
     }
     unsafe {
-        let (prev, before) = {
-            let _c = clip(owner)?;
-            let mut prev = vec![];
-            let mut f = EnumClipboardFormats(0);
-            while f != 0 {
-                if !matches!(f, 1 | 7 | 13 | 16) {
-                    return Err("剪贴板含非纯文本，未自动覆盖。".into());
-                }
-                prev.push((f, read_format(f, 1_048_576, false)?));
-                f = EnumClipboardFormats(f);
-            }
-            (prev, GetClipboardSequenceNumber())
-        };
+        let (prev, before) = save_restorable_clipboard(owner, false)?;
         let source_pid = pid(focused);
         if source_pid == 0
             || !same_capture_focus(source, focused)
@@ -2537,6 +2651,72 @@ fn clipboard_edit_selection(
         }
     }
     Err("没有复制到文本。".into())
+}
+
+fn clipboard_document_selection(
+    source: HWND,
+    focused: HWND,
+    owner: HWND,
+    fallback: bool,
+    selected: &Selection,
+    cancel: &AtomicBool,
+    confirmed_empty: &mut bool,
+) -> Res<Option<String>> {
+    if !fallback {
+        return empty_or_unavailable(selected, false, confirmed_empty);
+    }
+    if standard_edit_password(focused) == Some(true) {
+        return Err("不读取密码字段。".into());
+    }
+    let source_pid = pid(source);
+    if source_pid == 0
+        || (!focused.is_null() && pid(focused) != source_pid)
+        || !same_capture_focus(source, focused)
+    {
+        return empty_or_unavailable(selected, true, confirmed_empty);
+    }
+    unsafe {
+        let (prev, before) = save_restorable_clipboard(owner, true)?;
+        if !same_capture_focus(source, focused) || GetClipboardSequenceNumber() != before {
+            return Err("选区、输入位置或剪贴板已改变，请在原窗口重试。".into());
+        }
+        let copy_replied = send_appcommand_copy(source, cancel)?;
+        // Wait for the verified browser/document process to publish its copy,
+        // then immediately read and restore the original clipboard.
+        let until = Instant::now() + Duration::from_millis(if copy_replied { 450 } else { 150 });
+        while Instant::now() < until {
+            thread::sleep(Duration::from_millis(15));
+            let seq = GetClipboardSequenceNumber();
+            if seq == before {
+                continue;
+            }
+            let Ok(_c) = clip(owner) else { continue };
+            match clipboard_change(
+                before,
+                seq,
+                GetClipboardSequenceNumber(),
+                source_pid,
+                pid(GetClipboardOwner()),
+            ) {
+                ClipChange::Pending => continue,
+                ClipChange::OtherWriter => {
+                    return Err("剪贴板由另一个进程写入，没有读取或恢复。".into())
+                }
+                ClipChange::OriginalApp => {}
+            }
+            let (text, _complete) = read_and_restore_text(&prev)?;
+            // Never interrupt the clipboard restoration after sending APPCOMMAND_COPY.
+            selection_still_requested(cancel)?;
+            if !same_capture_focus(source, focused) {
+                return Err("前台窗口或输入位置已切换，已恢复原剪贴板。".into());
+            }
+            return match text {
+                Some(text) => Ok(Some(text)),
+                None => empty_or_unavailable(selected, true, confirmed_empty),
+            };
+        }
+    }
+    empty_or_unavailable(selected, true, confirmed_empty)
 }
 
 static STALLED_UIA: AtomicBool = AtomicBool::new(true);
@@ -3193,6 +3373,161 @@ mod selection_tests {
             (false, Selection::RangeUnavailable),
         ]);
         assert!(matches!(unavailable, Selection::RangeUnavailable));
+    }
+
+    #[test]
+    fn uia_selection_rejects_embedded_object_placeholder() {
+        for raw in [
+            "Test received.\n\u{fffc}\nFeedback\nChatGPT can make mistakes.\n\u{fffc}",
+            "test\n\u{fffc}\nChatGPT said:\nTest received.",
+            "\u{fffc}",
+        ] {
+            let units: Vec<u16> = raw.encode_utf16().collect();
+            let selected = bounded_uia_selection(1, |_, _| Some(units.as_slice()));
+            assert!(
+                matches!(
+                    selected,
+                    Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)
+                ),
+                "expected EmbeddedObject rejection for UIA text containing U+FFFC"
+            );
+            let error = selection_unavailable(&selected, false);
+            assert!(document_failure_allows_manual_recovery(error));
+        }
+
+        // Truncated or malformed UTF-16 still reports Incomplete before EmbeddedObject.
+        let malformed = [0xfffc_u16, 0xd800];
+        assert!(matches!(
+            bounded_uia_selection(1, |_, _| Some(malformed.as_slice())),
+            Selection::Incomplete
+        ));
+
+        // EmbeddedObject stops the ancestor walk immediately instead of falling back.
+        let candidates = std::iter::once((
+            false,
+            Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject),
+        ))
+        .chain(std::iter::once_with(|| {
+            panic!("continued walking after EmbeddedObject")
+        }));
+        assert!(matches!(
+            scoped_text_selection(candidates),
+            Selection::DocumentUnreadable(DocumentReadIssue::EmbeddedObject)
+        ));
+    }
+
+    #[test]
+    fn document_embedded_object_fallback_gates_and_appcommand_copy() {
+        use std::sync::atomic::AtomicIsize;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        let selected = Selection::DocumentEmbeddedObject;
+        assert_eq!(
+            selection_unavailable(&selected, false),
+            DOCUMENT_EMBEDDED_OBJECT
+        );
+        assert_eq!(
+            selection_unavailable(&selected, true),
+            DOCUMENT_EMBEDDED_OBJECT
+        );
+        assert!(document_failure_allows_manual_recovery(
+            selection_unavailable(&selected, false)
+        ));
+        assert!(!ia2_has_fallback(true, true, &selected));
+
+        // When clipboard fallback is disabled, never touch the clipboard or send messages.
+        let cancel = AtomicBool::new(false);
+        let mut confirmed_empty = true;
+        let disabled = clipboard_document_selection(
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            false,
+            &selected,
+            &cancel,
+            &mut confirmed_empty,
+        );
+        assert_eq!(disabled, Err(DOCUMENT_EMBEDDED_OBJECT.into()));
+        assert!(!confirmed_empty);
+
+        // Only plain-text and known Chromium text-HTML HGLOBAL formats are restorable.
+        for allowed in [
+            "HTML Format",
+            "Chromium internal source RFH token",
+            "Chromium internal source URL",
+        ] {
+            assert!(is_restorable_registered_clipboard_format(allowed));
+        }
+        for rejected in ["PNG", "Rich Text Format", "Object Descriptor", ""] {
+            assert!(!is_restorable_registered_clipboard_format(rejected));
+        }
+        assert_eq!(appcommand_copy_lparam(), 36 << 16);
+
+        // Verify targeted WM_APPCOMMAND(APPCOMMAND_COPY) dispatch & cancel gate on a local HWND.
+        static RECEIVED_WPARAM: AtomicUsize = AtomicUsize::new(0);
+        static RECEIVED_LPARAM: AtomicIsize = AtomicIsize::new(0);
+        static REPLY_RESULT: AtomicIsize = AtomicIsize::new(1);
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if msg == WM_APPCOMMAND {
+                RECEIVED_WPARAM.store(wparam, Ordering::SeqCst);
+                RECEIVED_LPARAM.store(lparam, Ordering::SeqCst);
+                return REPLY_RESULT.load(Ordering::SeqCst);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let class_name = wide("QingDockAppCommandProbe");
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(probe_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        let _ = unsafe { RegisterClassW(&wc) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("probe").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinstance,
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+
+        RECEIVED_WPARAM.store(0, Ordering::SeqCst);
+        RECEIVED_LPARAM.store(0, Ordering::SeqCst);
+        cancel.store(true, Ordering::SeqCst);
+        assert!(send_appcommand_copy(hwnd, &cancel).is_err());
+        assert_eq!(RECEIVED_WPARAM.load(Ordering::SeqCst), 0);
+
+        cancel.store(false, Ordering::SeqCst);
+        REPLY_RESULT.store(1, Ordering::SeqCst);
+        assert_eq!(send_appcommand_copy(hwnd, &cancel), Ok(true));
+        assert_eq!(RECEIVED_WPARAM.load(Ordering::SeqCst), hwnd as usize);
+        assert_eq!(RECEIVED_LPARAM.load(Ordering::SeqCst), 36 << 16);
+
+        REPLY_RESULT.store(0, Ordering::SeqCst);
+        assert_eq!(send_appcommand_copy(hwnd, &cancel), Ok(false));
+
+        unsafe {
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

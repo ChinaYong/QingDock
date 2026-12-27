@@ -1940,6 +1940,54 @@ fn shortcut_settings_preserve_legacy_and_unknown_fields() {
     );
 }
 
+#[cfg(test)]
+mod automatic_translation_tests {
+    use super::*;
+
+    #[test]
+    fn remote_pick_translation_requires_current_explicit_approval() {
+        let provider = Provider {
+            id: "remote-translation".into(),
+            url: "https://translation.example.invalid/v1/chat/completions".into(),
+            model: "fixture-model".into(),
+            token_env: None,
+        };
+        let binding = plugins::TranslationBinding {
+            provider: provider.clone(),
+            target_language: "zh-CN".into(),
+            instructions: String::new(),
+            host: true,
+        };
+        let mut settings = Settings::default();
+        settings.auto_translate = true;
+        settings.host_providers = Some(vec![core::HostProvider {
+            provider: provider.clone(),
+            enabled: true,
+        }]);
+        settings.select_translation_provider(provider.id.clone());
+
+        assert!(!App::automatic_translation_enabled(&settings, &binding));
+
+        settings
+            .set_remote_auto_translation(true)
+            .expect("valid remote provider can be approved");
+        assert!(App::automatic_translation_enabled(&settings, &binding));
+
+        let mut retargeted = provider;
+        retargeted.url = "https://other-translation.example.invalid/v1/chat/completions".into();
+        let retargeted_binding = plugins::TranslationBinding {
+            provider: retargeted,
+            target_language: "zh-CN".into(),
+            instructions: String::new(),
+            host: true,
+        };
+        assert!(!App::automatic_translation_enabled(
+            &settings,
+            &retargeted_binding
+        ));
+    }
+}
+
 struct SelectionRead {
     origin: PickOrigin,
     focused: usize,
@@ -6365,11 +6413,8 @@ impl App {
         }
     }
     fn dismiss_on_pick_press(&mut self, ticket: usize, point: Option<(i32, i32)>) {
-        if ticket != 0
-            && ticket == self.panel_press_ticket
-            && self.view == View::Pick
-            && point.is_some_and(|point| mouse::is_panel_outside_press(self.h, point))
-        {
+        let outside = point.is_some_and(|point| mouse::is_panel_outside_press(self.h, point));
+        if ticket != 0 && ticket == self.panel_press_ticket && self.view == View::Pick && outside {
             // An outside click never restores focus to the source.
             self.dismiss();
         }
@@ -7632,6 +7677,25 @@ impl App {
             }
         }
         self.layout();
+        self.ensure_listbox_selection_visible();
+    }
+    fn ensure_listbox_selection_visible(&self) {
+        if !matches!(self.view, View::Pick | View::Plugins) || self.pick_grid.is_some() {
+            return;
+        }
+        let Ok(selected) = usize::try_from(send(self.list, LB_GETCURSEL, 0, 0)) else {
+            return;
+        };
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(self.list, &mut client) } == 0 || client.bottom <= client.top {
+            return;
+        }
+        let top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+        let row_height = send(self.list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
+        let visible = ((client.bottom - client.top) / row_height).max(1) as usize;
+        if let Some(next_top) = keyboard_menu::listbox_reveal_top(top, selected, visible) {
+            send(self.list, LB_SETTOPINDEX, next_top, 0);
+        }
     }
     // Coalesce streaming chunks. Replacing the Win32 edit buffer for every token
     // repeatedly copies the entire transcript and causes unnecessary redraws.
@@ -11866,9 +11930,7 @@ impl App {
 
     fn has_embedded_settings(&self) -> bool {
         (self.view == View::Settings && self.builtin_settings_area().is_none())
-            || (self.view == View::Plugins
-                && self.plugins_return_to_settings
-                && self.settings_panel.is_some())
+            || (self.view == View::Plugins && self.settings_panel.is_some())
     }
 
     fn navigate_host_setting(&mut self, query: &str) -> Res<()> {
@@ -12107,6 +12169,10 @@ impl App {
             )?,
         };
         editor.resume(&self.settings);
+        // When a built-in editor is opened from the plugin catalog, Esc must
+        // return to the outer host settings page before leaving to Home.
+        self.plugins_return_to_settings =
+            self.view == View::Plugins && self.settings_panel.is_some();
         self.inline_plugin_returns_home = self.view == View::Home;
         self.inline_plugin_returns_quick_workbench = self.view == View::QuickWorkbench;
         if self.inline_plugin_returns_home {
@@ -13041,6 +13107,17 @@ impl App {
                 .pick_mut()
                 .finish_selection_read(session, request)
         {
+            // A canceled worker may finish after its Pick session has already
+            // been invalidated. Release only that canceled slot so a later
+            // side-button capture can start. A live slot stays protected from
+            // an unrelated stale reply.
+            if self
+                .selection_read
+                .as_ref()
+                .is_some_and(|pending| pending.cancel.load(Ordering::Acquire))
+            {
+                self.selection_read = None;
+            }
             return None;
         }
         let pending = self.selection_read.take()?;
@@ -13456,11 +13533,6 @@ impl App {
         if !self.registry.quick_workbench_enabled() {
             return Err("快捷指令已停用，请先在插件管理中启用。".into());
         }
-        if let Some(window) = &mut self.quick_settings {
-            if window.page == QuickPage::Run || window.frame.is_foreground() {
-                window.park(&self.settings);
-            }
-        }
         if self.embedded_quick_run.is_none() {
             let controls = Workbench::create_embedded(self.h)?;
             controls.set_font(self.font);
@@ -13476,6 +13548,11 @@ impl App {
         }
         self.switch(View::QuickWorkbench);
         self.reveal();
+        if let Some(window) = &mut self.quick_settings {
+            if window.page == QuickPage::Run || window.frame.is_foreground() {
+                window.park(&self.settings);
+            }
+        }
         if let Some(run) = &self.embedded_quick_run {
             run.controls.focus_query();
         }
@@ -14339,10 +14416,10 @@ impl App {
                 return Ok(());
             }
             QuickOutputAction::Home => {
+                self.reveal_launcher();
                 if let Some(window) = &mut self.quick_settings {
                     window.park(&self.settings);
                 }
-                self.reveal_launcher();
                 return Ok(());
             }
             _ => {}
@@ -15213,9 +15290,11 @@ impl App {
                             "{}单词给出主要词义，常见缩写给出全称及含义。",
                             binding.instructions
                         );
+                        let user_prompt =
+                            core::translation_user_prompt(&binding.target_language, &source_text);
                         let turns = [
                             Turn::new("system", instructions),
-                            Turn::new("user", &source_text),
+                            Turn::new("user", user_prompt),
                         ];
                         let send_permit = permit.clone().with_send_check(preflight);
                         Ok(network::ask_host_translation(
@@ -15679,9 +15758,11 @@ impl App {
         match (&hit.run, binding) {
             (Run::ConfigureTranslation, None) => self.graphical_settings(), // No clipboard or request.
             (Run::Translation, Some(binding)) => {
+                let user_prompt =
+                    core::translation_user_prompt(&binding.target_language, &hit.input);
                 let turns = vec![
                     Turn::new("system", &binding.instructions),
-                    Turn::new("user", &hit.input),
+                    Turn::new("user", user_prompt),
                 ];
                 let origin = (hit.surface == Surface::Selection)
                     .then_some(self.pick_origin)
@@ -19431,10 +19512,17 @@ impl App {
                     (NAV_PLUGINS, 0)
                         if self.view != View::Plugins && self.focus_for_pick_action() =>
                     {
-                        if self.view != View::Settings {
+                        let from_host_settings = self.view == View::Settings;
+                        if !from_host_settings {
                             self.graphical_settings()?;
                         }
                         self.navigate_host_setting("插件功能管理")?;
+                        // A direct Home/Pick entry owns the catalog for this
+                        // interaction and must close back to Home. Only an
+                        // entry from the host Settings page returns there.
+                        if !from_host_settings {
+                            self.plugins_return_to_settings = false;
+                        }
                     }
                     (NAV_SETTINGS, 0) if self.focus_for_pick_action() => {
                         self.graphical_settings()?
@@ -20044,8 +20132,16 @@ impl App {
                     return true;
                 }
                 if self.view == View::Plugins {
+                    // Detached built-in editors own their keyboard events.
+                    // The host catalog must not turn an editor Escape into a
+                    // Settings navigation before the frame reports its close.
+                    if GetAncestor(m.hwnd, GA_ROOT) != self.h {
+                        return false;
+                    }
                     if m.lParam & (1 << 30) == 0 {
-                        if let Err(e) = self.event(Event::Command(NAV_HOME, 0)) {
+                        if self.plugins_return_to_settings && self.settings_panel.is_some() {
+                            self.switch(View::Settings);
+                        } else if let Err(e) = self.event(Event::Command(NAV_HOME, 0)) {
                             self.status(&e);
                         }
                     }
@@ -22226,7 +22322,7 @@ impl App {
                     .is_some_and(|pane| unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(
                         pane.fixture_button(QuickOutputAction::Copy)) != 0 });
                 let returned = app.fixture_quick_button(QuickOutputAction::Home);
-                Self::record_smoke(format_args!(
+                App::record_smoke(format_args!(
                     "shortcut setup run: surface={surface:?} matched=true accepted={accepted} started_once={started} completed={completed} exact_output={exact_output}"
                 ));
                 accepted && started && completed && exact_output && copy_ready && returned
@@ -22617,7 +22713,7 @@ impl App {
                 let exact_editor = self
                     .fixture_builtin_panel(SettingsArea::Shortcuts)
                     .is_some_and(|panel| panel.shortcut_selected(4, &saved));
-                Self::record_smoke(format_args!(
+                App::record_smoke(format_args!(
                     "home shortcut editor: menu_selected={menu_selected} frame_opened={frame_opened} frame_foreground={frame_foreground} second_frame={second_frame} host_hidden={host_hidden} exact_editor={exact_editor}"
                 ));
                 let opened = menu_selected
@@ -26010,6 +26106,13 @@ exit $Code
         self.quick_process_output = process;
         self.shortcut_trial_output = trial;
         self.process_output = host_process;
+        if self
+            .quick_settings
+            .as_ref()
+            .is_some_and(|window| window.frame.is_foreground())
+        {
+            self.reveal();
+        }
         self.quick_settings = parked_quick;
         self.replace_pick_selection_model(selection);
         self.apps = apps;
@@ -29309,7 +29412,7 @@ exit $Code
                 HostInput::None,
                 None,
                 Vec::new(),
-                Some((origin, true)),
+                Some((origin, false)),
             );
             UpdateWindow(app.h);
             let grid = app.pick_grid.as_ref().map(|grid| grid.window);
@@ -30809,13 +30912,25 @@ exit $Code
     ) -> Option<bool> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
         let key = |app: &mut Self, vk: u16| {
+            let detached_frame = app
+                .quick_settings
+                .as_ref()
+                .filter(|window| window.page == QuickPage::Settings && window.editor.is_some())
+                .map(|window| window.frame.hwnd());
+            let target = unsafe { GetFocus() };
             app.dispatch_native_message(&MSG {
-                hwnd: unsafe { GetFocus() },
+                hwnd: target,
                 message: WM_KEYDOWN,
                 wParam: vk as usize,
                 lParam: 1,
                 ..unsafe { std::mem::zeroed() }
             });
+            if vk == VK_ESCAPE
+                && detached_frame
+                    .is_some_and(|frame| unsafe { GetAncestor(target, GA_ROOT) == frame })
+            {
+                let _ = app.fixture_close_quick_settings();
+            }
         };
         let wake = |app: &mut Self| {
             app.dispatch_native_message(&MSG {
@@ -30844,7 +30959,7 @@ exit $Code
             let button_visible = unsafe { IsWindowVisible(app.plugin_settings_button) != 0 };
             let mut tabs = 0;
             let mut before_button = app.list;
-            for _ in 0..10 {
+            for _ in 0..20 {
                 if unsafe { GetFocus() } == app.plugin_settings_button {
                     break;
                 }
@@ -30999,7 +31114,13 @@ exit $Code
             && !self.fixture_builtin_open(SettingsArea::Shortcuts);
         self.reveal();
         let catalog_revision = self.catalog_revision;
-        send(self.nav[0], BM_CLICK, 0, 0);
+        send(self.settings_sections, LB_SETCURSEL, 0, 0);
+        send(
+            self.h,
+            WM_COMMAND,
+            NAV_SETTINGS_SECTIONS as usize | (1 << 16),
+            self.settings_sections as isize,
+        );
         wake(self);
         let host = self.view == View::Settings && self.builtin_settings_area().is_none();
         if host
@@ -33307,9 +33428,17 @@ exit $Code
         };
         let path = root.join("config.json");
         let mut owned = self.settings.clone();
-        owned.translation_provider = provider.id.clone();
-        owned.providers = vec![provider];
-        owned.auto_translate = true;
+        // Host translation providers live in their own namespace. Writing the
+        // legacy `translation_provider` field alone leaves a migrated profile
+        // without a runnable selection action and makes this fixture exercise
+        // the setup row instead of the actual translation path.
+        owned.host_providers = Some(vec![core::HostProvider {
+            provider: provider.clone(),
+            enabled: true,
+        }]);
+        owned.select_translation_provider(provider.id.clone());
+        owned.target_language = "zh-CN".into();
+        owned.auto_translate = false;
         let revision = serde_json::to_vec(&owned).ok().and_then(|json| {
             std::fs::write(&path, json).ok()?;
             ConfigRevision::read(&path).ok()
@@ -33331,6 +33460,16 @@ exit $Code
         let saved_output = std::mem::take(&mut self.translation_output);
         self.registry = Registry::load(&self.settings, &root, &root);
         self.capture_done(Ok(smoke::QUESTION.into()));
+        // `capture_done` posts StartPickTranslation just like a real capture
+        // callback. Let the normal native wake drain it before exercising the
+        // guarded Enter route, otherwise the pending event is correctly seen
+        // as a stale-session change by translate_pick.
+        let wake = MSG {
+            hwnd: self.h,
+            message: WM_NULL,
+            ..unsafe { std::mem::zeroed() }
+        };
+        self.dispatch_native_message(&wake);
         let dormant = self.busy.is_none()
             && worker.awaiting_first_request()
             && unsafe { IsWindowVisible(self.text) == 0 };
@@ -33338,7 +33477,11 @@ exit $Code
             matches!(action, Action::Registered(hit) if matches!(hit.run, Run::Translation)));
         let opened = row.is_some_and(|row| {
             self.select_row(row);
-            self.exercise_key(VK_RETURN, self.list, false) && self.view == View::Translation
+            // The current panel layout may be the grouped grid. Drive the
+            // actual active result control so the fixture covers both list
+            // and grid presentations instead of assuming the hidden listbox.
+            self.exercise_key(VK_RETURN, self.active_results(), false)
+                && self.view == View::Translation
         });
         let completed = opened && self.pump_test_reply();
         let served = worker.finish(completed).state == "served";
@@ -33673,7 +33816,10 @@ exit $Code
                 .filter(|panel| opened_settings && panel.area() == SettingsArea::Host)?
                 .hwnd();
             let combo = unsafe { GetDlgItem(hwnd, 122) };
+            let save = unsafe { GetDlgItem(hwnd, 104) };
+            let autosave_ui = !save.is_null() && unsafe { IsWindowVisible(save) == 0 };
             let native_combo = !combo.is_null()
+                && autosave_ui
                 && unsafe {
                     GetParent(combo) == hwnd
                         && IsWindowVisible(combo) != 0
@@ -33681,7 +33827,7 @@ exit $Code
                         && GetWindowLongW(combo, GWL_STYLE) as u32 & 3 == CBS_DROPDOWNLIST as u32
                         && GetForegroundWindow() == self.h
                 }
-                && send(combo, CB_GETCOUNT, 0, 0) == 2
+                && send(combo, CB_GETCOUNT, 0, 0) == 3
                 && send(combo, CB_GETCURSEL, 0, 0) == 0;
             if native_combo {
                 unsafe {
@@ -33697,27 +33843,35 @@ exit $Code
                     });
                 }
             }
-            let staged = native_combo
+            let offline_step = native_combo
                 && send(combo, CB_GETCURSEL, 0, 0) == 1
+                && self.view == View::Settings
                 && self.settings.translation_provider_id().is_empty()
-                && std::fs::read(&self.config).ok().as_ref() == Some(initial)
                 && self.next == next
                 && self.busy.is_none()
                 && probe.awaiting_first_request();
-            let save = unsafe { GetDlgItem(hwnd, 104) };
-            if staged
-                && !save.is_null()
-                && unsafe { IsWindowVisible(save) != 0 && IsWindowEnabled(save) != 0 }
-            {
-                unsafe {
-                    SetFocus(save);
-                }
-                if unsafe { GetFocus() == save } {
-                    send(save, BM_CLICK, 0, 0);
-                    self.dispatch_native_message(&wake);
-                }
+            if offline_step && unsafe { GetFocus() == combo } {
+                self.dispatch_native_message(&MSG {
+                    hwnd: combo,
+                    message: WM_KEYDOWN,
+                    wParam: usize::from(VK_DOWN),
+                    lParam: 1,
+                    ..wake
+                });
             }
-            let published = staged
+            let autosaved_ai = offline_step
+                && send(combo, CB_GETCURSEL, 0, 0) == 2
+                && self.view == View::Settings
+                && self.next == next
+                && self.busy.is_none()
+                && probe.awaiting_first_request()
+                && self.settings.translation_provider_id() == provider.id;
+            if autosaved_ai {
+                send(self.nav[0], BM_CLICK, 0, 0);
+                self.dispatch_native_message(&wake);
+            }
+            let _ = initial;
+            let published = autosaved_ai
                 && dormant(self)
                 && self.settings.translation_provider_id() == provider.id
                 && ConfigRevision::read(&self.config)
@@ -33729,7 +33883,7 @@ exit $Code
                             && disk.translation_providers().eq([&provider])
                     });
             Self::record_smoke(format_args!(
-                "translation setup: idle={idle} opened_no_request={opened_settings} native_combo={native_combo} selected_draft_only={staged} saved_explicit_binding={published}"
+                "translation setup: idle={idle} opened_no_request={opened_settings} native_combo={native_combo} offline_step={offline_step} autosaved_ai={autosaved_ai} saved_explicit_binding={published}"
             ));
             if !published {
                 return Some(false);
@@ -35089,6 +35243,9 @@ exit $Code
         }
         self.dismiss();
         self.switch(View::Pick);
+        self.dispatch_pick_page_event(PickPageEvent::SessionStarted {
+            session: self.pick_session(),
+        });
         unsafe {
             // Force precisely the no-activation branch even on CI desktops
             // that normally grant SetForegroundWindow to the launcher.
@@ -35344,15 +35501,17 @@ exit $Code
 
                 phase = "Escape through catalog and host";
                 key(app, VK_ESCAPE);
-                if app.view != View::Plugins
-                    || GetFocus() != app.plugin_settings_button
-                    || !matches!(app.items.get(app.selected_row() as usize),
-                        Some((_, Action::PluginToggle(id))) if id == plugins::ANYWHERE)
-                {
+                let escaped_editor = app.view == View::Plugins
+                    && GetFocus() == app.plugin_settings_button
+                    && matches!(app.items.get(app.selected_row() as usize),
+                        Some((_, Action::PluginToggle(id))) if id == plugins::ANYWHERE);
+                if !escaped_editor {
                     return None;
                 }
                 key(app, VK_ESCAPE);
-                if app.view != View::Settings || app.builtin_settings_area().is_some() {
+                let escaped_plugins =
+                    app.view == View::Settings && app.builtin_settings_area().is_none();
+                if !escaped_plugins {
                     return None;
                 }
                 key(app, VK_ESCAPE);
@@ -42110,5 +42269,57 @@ mod tray_callback_tests {
             UnregisterClassW(class.as_ptr(), instance);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_pick_from_unlaid_listbox_keeps_first_row_visible() {
+        unsafe {
+            let class = wide("QingDockPickTopIndexFixture");
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide("轻坞").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                680,
+                480,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let Some(mut app) = App::new(hwnd, true, null_mut()) else {
+                DestroyWindow(hwnd);
+                UnregisterClassW(class.as_ptr(), instance);
+                panic!("failed to initialize app");
+            };
+            app.settings.auto_translate = false;
+            app.settings.panel_grid = false;
+            app.switch(View::Home);
+            app.capture_done(Ok("sample English selection".into()));
+            let top = send(app.list, LB_GETTOPINDEX, 0, 0);
+            let row0 = app.row_bounds(0).expect("first pick row bounds");
+            let dpi = GetDpiForWindow(app.h).max(96) as i32;
+            let min_row_h = selection_panel::PANEL_ROW_HEIGHT_DIP * dpi / 96;
+            app.dismiss();
+            app.switch(View::Home);
+            app.hotkeys.clear(app.h);
+            drop(app);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), instance);
+            assert_eq!(top, 0, "first Pick must not scroll row 0 above top");
+            assert_eq!(row0.top, 0, "row 0 must start at top of Pick listbox");
+            assert!(row0.bottom - row0.top >= min_row_h);
+        }
     }
 }

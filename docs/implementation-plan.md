@@ -2,7 +2,7 @@
 
 **先完成主程序。** 同一个 Windows 候选版本必须通过[主程序功能清单](#主程序功能清单)和 [v08 UI/UX 验收清单](#v08-uiux-验收清单)，两项通过后恢复插件开发。快捷指令和 AI Anywhere 保留现有入口，主程序阶段优先处理误执行、误发送等严重回归。用现有测试包回归宿主的接入、授权和调度。
 
-这里统一维护开发顺序。[路线图](roadmap.md)记录已有能力和证据，[验收用例](workflow-acceptance.md)定义通过条件。用户指定的工作优先。只说「继续」时，选第一条还缺交付物且当前能做的任务。
+这里统一维护开发顺序。[路线图](roadmap.md)记录已有能力和证据，[验收用例](workflow-acceptance.md)定义通过条件。[AI 开发接手与交接](agent-workflow.md)规定读取顺序、任务卡和交接格式。用户指定的工作优先。只说「继续」时，选第一条还缺交付物且当前能做的任务。
 
 完整范围见[快捷指令规格](plugins/quick-commands-spec.md)和 [AI Anywhere 规格](plugins/anywhere-spec.md)。[功能矩阵](feature-matrix.md)逐项记录实现、证据和缺口。矩阵里的优先级说明重要性，当前实施顺序以此处队列为准。
 
@@ -22,9 +22,9 @@
 - 已修复 smoke 的 `host_foreground`、`panel_ready` 和快捷指令 `command` 前置失败。smoke-only 前台授权只在测试入口生效，生产托盘和启动路径仍遵循 Windows 前台策略。
 - 快捷指令 fixture 使用临时 `.cmd` 包装脚本，成功码、失败码、Launcher、Selection 及两种布局均完成参数、输出、焦点、状态和历史核对。生产 PowerShell 执行策略没有改变。
 - ordinary Anywhere 已通过 fixture setup、面板同帧重开、模型 admission 和旧宿主状态保留检查。IA2 捕获优先查询 IA2 服务接口，并保留旧接口回退。
-- 纯 Rust 证据为 `cargo test --locked --manifest-path rust/Cargo.toml` 的 396 passed、0 failed、3 ignored。Release smoke 已拆成 `--smoke-test` 确定性自动层、`--smoke-desktop` 桌面托管层和 `--smoke-manual` 人工验收清单，退出码只反映确定性自动层；T4 仍需按验收契约扩展实机样本，不能仅凭 smoke 宣布全部完成。
+- 纯 Rust 证据为 `cargo test --locked --manifest-path rust/Cargo.toml` 的 398 passed、0 failed、3 ignored（含首次打开 Pick 列表防滚出回归单测 `first_pick_from_unlaid_listbox_keeps_first_row_visible` 和远程 Pick 自动翻译必须得到当前明确授权的单测 `remote_pick_translation_requires_current_explicit_approval`），`python tools/test_verify_portable.py` 6 passed。Release smoke 已拆成 `--smoke-test` 确定性自动层、`--smoke-desktop` 桌面托管层和 `--smoke-manual` 人工验收清单，退出码只反映确定性自动层；T4 仍需按验收契约扩展实机样本，不能仅凭 smoke 宣布全部完成。
 - Pick 自动翻译的页面层已加入 `session + selection_revision + request_id` 票据、确定性资格规划器和重复完成回包保护。新选区会立即清除旧译文，App worker 回包必须匹配当前票据；网络、焦点和真实第三方应用仍由宿主适配与实机验收负责。
-- 本轮本机 Release 的确定性自动层仍有 Home 翻译线协议、插件导航和文本预设夹具失败。完整翻译打开属于桌面托管层，需用 `--smoke-desktop` 观察；其回执已完成 URL 排除、文本捕获、译文显示、完整翻译打开和选区替换清理。打开动作此前因后台观察线程复用取消令牌而被取消，现已隔离用户触发的选区复核令牌。
+- 本机 Release 确定性自动层（`--smoke-test`）现已全部通过（`EXIT=0`，`smoke tier deterministic: passed=true`）：修复了首次打开 Pick/Plugins 列表因 `0×0` 布局前 `LB_SETCURSEL(0)` 导致首行滚出顶部的 Win32 生产缺陷、修复了独立窗口返回主窗时先 `park()` 再 `reveal` 触发前台丢失的生产缺陷，并将插件设置导航与 Home 翻译设置夹具对齐到 v08 控件布局、三引擎下拉和自动保存。当前本机 `--smoke-desktop` 仍记录 `automatic Pick translation: excluded=false captured=false ... loopback=first_accept/pending`，因此桌面托管层的自动翻译捕获、译文展示、完整翻译打开和选区替换清理尚未闭环；不把这次失败冒烟当作真实 P4 通过。打开动作此前因后台观察线程复用取消令牌而被取消，现已隔离用户触发的选区复核令牌。
 - Tabbit 已确认 ChatGPT Web 输入框的完整选区文本。Chromium 正文合成页和记事本输入框也完成取词、Pick 面板展示和本地回环 AI 翻译，三次响应正文均为 `你好，世界`。切换选区会产生新的请求，空选区进入快捷菜单，切窗会收起旧面板。当前 CUA 无法接管 QingDock 自绘 Win32 窗口，面板以截图和回环请求记录核对。
 
 ### P4 留给用户的实机验收
@@ -38,7 +38,7 @@
 ### 后续实现顺序
 
 1. 由用户完成上列硬件、真实正文、在线凭据、离线包和设备组合验收，记录成功次数、失败步骤和浏览器版本。
-2. 在已有本地回环夹具上继续验证授权拒绝、旧译文清理和晚到结果，代码路径已有合成覆盖。
+2. 已补 App 级单测，验证远程 Pick 自动翻译在未获得当前明确授权时保持零请求，且连接改址后旧授权不复用；已有页面层合成测试继续覆盖旧译文清理和晚到结果。桌面夹具仍需在能稳定完成捕获的托管 Windows 环境重跑。
 3. 若新样本复现 `selection translation opened=false`，只修复捕获或面板打开链路，再回归 P1/P2/P4。没有新的失败证据时不扩展通用重构。
 4. P4 实机结论完成后处理 P3/O1 的真实 Explorer 来源，再做 M1、Q1、T5 的同一构建候选复核。UU 远程仍按 P5 独立排期。
 
@@ -122,10 +122,8 @@
 
 ## 下一次怎样接手
 
-先查代码、产物和最近提交。如果已完成，更新队列对应行，选择下一条。只在结果或阻塞改变时维护一行交接，已有证据链接到提交、测试或构建，不粘贴整段日志。
-
-> 任务与用例｜改了什么，怎样试｜纯逻辑、托管 Windows、实机各自结果｜还缺什么、下次从哪一步接
+按 [AI 开发接手与交接](agent-workflow.md) 开工。先查代码、产物和最近提交，再从当前队列选择第一项可交付任务。长期文档只记录状态、证据范围和阻塞变化。
 
 可直接交给下一次 AI 的指令：
 
-> 按 AGENTS.md 和 docs/implementation-plan.md，完成队列里第一项能做的交付。先核对已有实现，按相关用例做出用户能试的结果并验证。缺设备时标清未测范围，继续不依赖该设备的部分。不要重写计划或自行发布。
+> 按 AGENTS.md、docs/agent-workflow.md 和 docs/implementation-plan.md，完成队列里第一项能做的交付。先核对已有实现，建立任务卡，按相关用例做出用户能试的结果并验证。缺设备时标清未测范围，继续不依赖该设备的部分。不要重写计划或自行发布。

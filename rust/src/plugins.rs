@@ -810,6 +810,7 @@ impl Visibility {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TranslationBinding {
     pub(crate) provider: core::Provider,
+    pub(crate) target_language: String,
     pub(crate) instructions: String,
     pub(crate) host: bool,
 }
@@ -829,6 +830,7 @@ impl TranslationBinding {
         }
         Some(Self {
             provider: provider.clone(),
+            target_language: settings.target_language.clone(),
             instructions: settings.translation().system_prompt,
             host: !settings.uses_legacy_translation(),
         })

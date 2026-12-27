@@ -1,6 +1,6 @@
 # QingDock 功能矩阵
 
-这张表回答「我现在能用它做什么，哪一步还不可靠」。[需求](requirements.md)定边界，[实施计划](implementation-plan.md)排工作，[验收契约](workflow-acceptance.md)给操作步骤。沿用全表源码基线 [82d35d7](https://github.com/ChinaYong/QingDock/tree/82d35d7c65780a77d938ca4a0bfab9845756bbe8)，T1、T2 与 O1 按 `23600d1` 局部复核，P4 补入用户反馈。各项证据及其适用范围见[路线图](roadmap.md)。
+这张表回答「我现在能用它做什么，哪一步还不可靠」。[需求](requirements.md)定边界，[实施计划](implementation-plan.md)排工作，[验收契约](workflow-acceptance.md)给操作步骤。[AI 开发接手与交接](agent-workflow.md)规定何时读取本表以及如何使用状态。沿用全表源码基线 [82d35d7](https://github.com/ChinaYong/QingDock/tree/82d35d7c65780a77d938ca4a0bfab9845756bbe8)，T1、T2 与 O1 按 `23600d1` 局部复核，P4 补入用户反馈。各项证据及其适用范围见[路线图](roadmap.md)。
 
 **读法：** ⚪ 未实现＝没有这项产品入口；🟡 部分实现＝能完成其中一段，仍缺功能；🔵 已实现待验证＝目标路径在源码中可达，缺本行要求的验证；🟢 已验收＝只对本行写明的场景和证据负责；🔴 存在明确问题＝有可定位的反例。P0 是基本操作及对象、执行正确性，P1 是让高频工作能日用，P2 是扩展或比较。实机、托管 Windows 和纯逻辑是不同证据；不把颜色相加算完成率。
 
@@ -28,7 +28,7 @@
 | 从 Home 输入或 Pick 划词，先看带上下文的草稿；也可明确选直发 | P0 | 🔵 | 两种模式已分开；草稿未发可修改。需用同一预设分别走两个入口，观察草稿零请求、确认直发仅一次、目标与正文正确（A1）。[提问策略](../rust/src/anywhere_question.rs) · [调度](../rust/src/anywhere_integration.rs) |
 | 提问时带真的图片，或带一个 TXT/MD 文件正文 | P0 | 🔵 | Home 有显式图文草稿，Pick 对单个支持的图片／文本文件提供相应动作；只在连接和预设许可范围内提交。回环请求能证明载荷形状，不能证明真实模型正确回答或覆盖真实 Explorer。[Home](../rust/src/home_vision_acquire.rs) · [Pick](../rust/src/pick_file_question.rs) · [传输](../rust/src/network.rs) |
 | 看完整回复、取消、区分部分与成功；复制、保存或返回 | P0 | 🔵 | 独立编辑页提供这些操作；需从两个入口实走一遍，换草稿或取消后不显示旧请求为本次成功。不是历史聊天管理。[回复窗口](../rust/src/anywhere_question_window.rs) |
-| 配一次翻译连接，从 Home 或 Pick 翻译；按需重看结果而不重发 | P1 | 🔵 | 有 `>fy`、选区翻译和自动 Pick 展示的合成证据；ChatGPT Web 输入框、Chromium 正文合成页和记事本均通过本地回环连接展示 `你好，世界`，选区变更请求已核对。在线凭据、离线语言包、未绑定、授权拒绝、旧译文清理和返回由用户环境继续验收，不默选其他连接。[候选](../rust/src/host_candidates.rs) · [使用方法](guide.md) |
+| 配一次翻译连接，从 Home 或 Pick 翻译；按需重看结果而不重发 | P1 | 🔵 | 有 `>fy`、选区翻译和自动 Pick 展示的合成证据；ChatGPT Web 输入框、Chromium 正文合成页和记事本均通过本地回环连接展示 `你好，世界`，选区变更请求已核对。远程 Pick 自动翻译的 App 单测证明未获当前明确授权时保持零请求，连接改址不会复用旧授权。在线凭据、离线语言包、旧译文清理和真实返回仍由用户环境继续验收，不默选其他连接。[候选](../rust/src/host_candidates.rs) · [使用方法](guide.md) |
 
 ## 快捷指令：从配置自己的动作到拿到结果
 

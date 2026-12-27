@@ -140,7 +140,10 @@ impl LoopbackProbe {
 
 pub fn loopback(question: &'static str, answer: &str) -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(question, answer.into()), (CONTINUED, SECOND.into())],
+        vec![
+            (question.into(), answer.into()),
+            (CONTINUED.into(), SECOND.into()),
+        ],
         Fixture::Regular,
     )
 }
@@ -151,7 +154,7 @@ pub fn selection_loopback(
     length_limited: bool,
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(question, answer.into())],
+        vec![(question.into(), answer.into())],
         Fixture::Selection { length_limited },
     )
 }
@@ -161,7 +164,10 @@ pub fn text_preset_loopback(
     systems: [&'static str; 2],
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(inputs[0], FIRST.into()), (inputs[1], SECOND.into())],
+        vec![
+            (inputs[0].into(), FIRST.into()),
+            (inputs[1].into(), SECOND.into()),
+        ],
         Fixture::TextPreset { systems },
     )
 }
@@ -171,7 +177,7 @@ pub fn direct_file_loopback(
     system: &'static str,
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(input, FIRST.into())],
+        vec![(input.into(), FIRST.into())],
         Fixture::DirectFile { system, png: false },
     )
 }
@@ -181,7 +187,7 @@ pub fn direct_png_loopback(
     system: &'static str,
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(input, FIRST.into())],
+        vec![(input.into(), FIRST.into())],
         Fixture::DirectFile { system, png: true },
     )
 }
@@ -194,7 +200,7 @@ pub fn direct_png_exact_loopback(
     png: Vec<u8>,
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback_with_png(
-        vec![(input, FIRST.into())],
+        vec![(input.into(), FIRST.into())],
         Fixture::DirectFile { system, png: true },
         Some(png),
     )
@@ -202,35 +208,54 @@ pub fn direct_png_exact_loopback(
 
 pub fn ordinary_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(QUESTION, FIRST.into()), (CONTINUED, SECOND.into())],
+        vec![
+            (QUESTION.into(), FIRST.into()),
+            (CONTINUED.into(), SECOND.into()),
+        ],
         Fixture::Ordinary,
     )
 }
 
 pub fn translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![(QUESTION, FIRST.into())], Fixture::Regular)
+    start_loopback(
+        vec![(
+            crate::core::translation_user_prompt("zh-CN", QUESTION),
+            FIRST.into(),
+        )],
+        Fixture::Regular,
+    )
 }
 
 pub fn automatic_pick_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
-    start_loopback(vec![("composer", "作曲家".into()), ("composer", "作曲家".into())],
-        Fixture::HomeTranslation { system: "把用户内容翻译为 zh-CN。保留结构和专有名词，只输出译文。单词给出主要词义，常见缩写给出全称及含义。" })
+    let prompt = crate::core::translation_user_prompt("zh-CN", "composer");
+    let system = format!(
+        "{}单词给出主要词义，常见缩写给出全称及含义。",
+        crate::core::translation_system_prompt("zh-CN")
+    );
+    start_loopback(
+        vec![(prompt.clone(), "作曲家".into()), (prompt, "作曲家".into())],
+        Fixture::HomeTranslation { system },
+    )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Fixture {
     Regular,
     Ordinary,
     TextPreset { systems: [&'static str; 2] },
     DirectFile { system: &'static str, png: bool },
     Selection { length_limited: bool },
-    HomeTranslation { system: &'static str },
+    HomeTranslation { system: String },
 }
 
 pub fn home_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
     start_loopback(
-        vec![(HOME_TRANSLATION_INPUT, FIRST.into())],
+        vec![(
+            crate::core::translation_user_prompt("ja-JP", HOME_TRANSLATION_INPUT),
+            FIRST.into(),
+        )],
         Fixture::HomeTranslation {
-            system: "把用户内容翻译为 ja-JP。保留结构和专有名词，只输出译文。",
+            system: crate::core::translation_system_prompt("ja-JP"),
         },
     )
 }
@@ -238,14 +263,14 @@ pub fn home_translation_loopback() -> Res<(Provider, LoopbackProbe)> {
 const HOME_TRANSLATION_MODEL: &str = "qingdock-smoke-home-translation";
 
 fn start_loopback(
-    exchanges: Vec<(&'static str, String)>,
+    exchanges: Vec<(String, String)>,
     fixture: Fixture,
 ) -> Res<(Provider, LoopbackProbe)> {
     start_loopback_with_png(exchanges, fixture, None)
 }
 
 fn start_loopback_with_png(
-    exchanges: Vec<(&'static str, String)>,
+    exchanges: Vec<(String, String)>,
     fixture: Fixture,
     expected_png: Option<Vec<u8>>,
 ) -> Res<(Provider, LoopbackProbe)> {
@@ -288,7 +313,7 @@ fn start_loopback_with_png(
 fn serve_exchanges(
     server: TcpListener,
     stage: &AtomicU8,
-    exchanges: &[(&str, String)],
+    exchanges: &[(String, String)],
     fixture: Fixture,
     expected_png: Option<&[u8]>,
 ) -> Result<(), Failure> {
@@ -296,17 +321,18 @@ fn serve_exchanges(
     let ordinary = matches!(fixture, Fixture::Ordinary);
     let direct_file = matches!(fixture, Fixture::DirectFile { .. });
     let direct_png = matches!(fixture, Fixture::DirectFile { png: true, .. });
-    let preset_systems = match fixture {
-        Fixture::TextPreset { systems } => Some(systems),
-        Fixture::DirectFile { system, .. } => Some([system, ""]),
+    let preset_systems = match &fixture {
+        Fixture::TextPreset { systems } => Some(*systems),
+        Fixture::DirectFile { system, .. } => Some([*system, ""]),
         _ => None,
     };
-    let translation_system = match fixture {
-        Fixture::HomeTranslation { system } => Some(system),
+    let translation_system = match &fixture {
+        Fixture::HomeTranslation { system } => Some(system.as_str()),
         _ => None,
     };
     let end = Instant::now() + Duration::from_secs(9);
-    for (i, &(ask, ref answer)) in exchanges.iter().enumerate() {
+    for (i, (ask, answer)) in exchanges.iter().enumerate() {
+        let ask = ask.as_str();
         let offset = i as u8 * 3;
         stage.store(offset, Ordering::Relaxed);
         let mut socket = loop {
@@ -460,7 +486,7 @@ fn serve_exchanges(
         {
             if !messages.windows(3).any(|turns| {
                 turns[0]["role"] == "user"
-                    && turns[0]["content"].as_str() == Some(*previous_ask)
+                    && turns[0]["content"].as_str() == Some(previous_ask.as_str())
                     && turns[1]["role"] == "assistant"
                     && turns[1]["content"].as_str() == Some(previous_answer.as_str())
                     && turns[2]["role"] == "user"
